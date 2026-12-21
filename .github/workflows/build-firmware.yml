@@ -1,74 +1,124 @@
-name: ZWRT Firmware Build Core
+name: Build ZWRT Firmware
 
 on:
-  workflow_call:
+  workflow_dispatch:
     inputs:
-      build_scope:
-        description: 'Build scope / device preset'
-        type: string
+      target:
+        description: 'Select device group or single device model'
+        type: choice
         required: true
-      devices:
-        description: 'Device slug(s) when build_scope=single_or_custom'
-        type: string
-        required: false
-        default: ''
+        default: 'star_sg350h (STAR SG350H)'
+        options:
+          # Batch groups
+          - '[GROUP] verified_flashable (26 flashable devices)'
+          - '[GROUP] zte_routers (3 routers)'
+          - '[GROUP] zte_pon_onus (28 PON ONUs & FTTR)'
+          - '[GROUP] zte_zx279133_all (31 devices)'
+          - '[GROUP] zx279131_all (4 devices - initramfs only)'
+          - '[GROUP] zx279128_all (1 device: zte_zxhn-z500)'
+          - '[GROUP] all (all 36 devices)'
+          # Routers (zte/zx279133)
+          - 'zte_zxslc-sr1010 (ZTE ZXSLC SR1010)'
+          - 'zte_zxslc-sr1010-max (ZTE ZXSLC SR1010 Max)'
+          - 'zte_zxslc-sr7420 (ZTE ZXSLC SR7420 / BE7200 MAX)'
+          # Verified / Flashable PON ONUs & FTTR (zte/zx279133 & zx279132)
+          - 'star_sg350h (STAR SG350H)'
+          - 'cmdc_hx5-9salite (CMDC HX5-9saLite)'
+          - 'cmdc_hx5-fm1pro (CMDC HX5-FM1Pro - ZX279132 Syzygy)'
+          - 'skyworth_sk-d840n (Skyworth SK-D840N)'
+          - 'skyworth_sk-d841n (Skyworth SK-D841N)'
+          - 'skyworth_sk-d847n (Skyworth SK-D847N)'
+          - 'skyworth_sk-d849n-cu (Skyworth SK-D849N CU)'
+          - 'zte_f7005mv3 (ZTE ZXHN F7005MV3)'
+          - 'zte_f7005tv3 (ZTE ZXHN F7005TV3)'
+          - 'zte_f7015mv3 (ZTE ZXHN F7015MV3)'
+          - 'zte_f7015tv3 (ZTE ZXHN F7015TV3)'
+          - 'zte_f7015uv3b (ZTE ZXHN F7015UV3b)'
+          - 'zte_f7615mv3 (ZTE ZXHN F7615MV3)'
+          - 'zte_f7615mv30 (ZTE ZXHN F7615MV30)'
+          - 'zte_f7615uv3b (ZTE ZXHN F7615UV3b)'
+          - 'zte_g7606v6 (ZTE ZXHN G7606V6)'
+          - 'zte_g7615 (ZTE ZXHN G7615 - ZX279132 Syzygy)'
+          - 'zte_g7615a (ZTE ZXHN G7615A - ZX279132 Syzygy)'
+          - 'zte_g7615av5 (ZTE ZXHN G7615AV5)'
+          - 'zte_g7615v2 (ZTE ZXHN G7615V2)'
+          - 'zte_g7715v5 (ZTE ZXHN G7715V5)'
+          - 'zte_hx5_fm1pro (ZTE ZXHN HX5-FM1Pro - ZX279132)'
+          # Initramfs-only PON ONUs (zte/zx279133)
+          - 'cmcc_fxm6000 (CMCC FXM6000 - initramfs only)'
+          - 'cmdc_dcmg150 (CMDC DCMG150 - initramfs only)'
+          - 'star_sg651h (STAR SG651H - initramfs only)'
+          - 'star_sg659hz (STAR SG659HZ - initramfs only)'
+          - 'zte_g100s-17n3 (ZTE ZXEN G100S/G100P-17N3 512M - initramfs only)'
+          - 'zte_g7611v2 (ZTE ZXHN G7611V2 - initramfs only)'
+          # ZX279131 platform (initramfs only)
+          - 'ruijie_t60g (Ruijie T60G - zx279131 initramfs only)'
+          - 'zte_f4610u (ZTE ZXHN F4610U - zx279131 initramfs only)'
+          - 'zte_f7610m0 (ZTE ZXHN F7610M0 - zx279131 initramfs only)'
+          - 'zte_f7610u (ZTE ZXHN F7610U - zx279131 initramfs only)'
+          # ZX279128 platform
+          - 'zte_zxhn-z500 (ZTE ZXHN Z500 - zx279128)'
       build_mode:
-        description: 'Build mode: auto or per-device'
-        type: string
-        required: false
+        description: 'Batch mode only: auto groups by target (multi-profile); per-device runs 1 job per device (max 20)'
+        type: choice
+        required: true
         default: auto
-      plugin_preset:
-        description: 'Plugin preset: default, recommended, or full'
-        type: string
-        required: false
-        default: default
+        options:
+          - auto
+          - per-device
       extra_packages:
-        description: 'Extra package names'
+        description: 'Optional extra package names (leave empty for official minimal config)'
         type: string
         required: false
         default: ''
       extra_config:
-        description: 'Extra .config lines'
+        description: 'Optional extra .config lines (newline or ";" separated; leave empty for official minimal config)'
         type: string
         required: false
         default: ''
       enable_ccache:
-        description: 'Enable CCache + dl/ cache'
+        description: 'Enable CCache + dl/ cache to speed up rebuilds'
         type: boolean
         required: false
         default: true
       publish_release:
-        description: 'Publish firmware to GitHub Releases'
+        description: 'Publish compiled firmware + sha256sums to GitHub Releases'
         type: boolean
         required: false
         default: false
       release_tag:
-        description: 'Custom GitHub Release tag'
+        description: 'Custom GitHub Release tag (optional; auto-generated as zwrt-YYYYMMDD-<sha> if empty)'
         type: string
         required: false
         default: ''
       retention_days:
-        description: 'Artifact retention days'
-        type: string
-        required: false
+        description: 'GitHub Actions artifact retention days'
+        type: choice
+        required: true
         default: '14'
-    secrets:
-      SR7420_UBOOT_BIN_B64:
-        required: false
-      SR7420_HEADER_BIN_B64:
-        required: false
+        options:
+          - '7'
+          - '14'
+          - '30'
+          - '90'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-firmware-${{ inputs.target }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   plan:
     name: Plan Firmware Matrix
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      contents: read
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       job_count: ${{ steps.plan.outputs.job_count }}
       total_devices: ${{ steps.plan.outputs.total_devices }}
+      resolved_scope: ${{ steps.plan.outputs.resolved_scope }}
       short_sha: ${{ steps.meta.outputs.short_sha }}
       release_tag: ${{ steps.meta.outputs.release_tag }}
     steps:
@@ -90,13 +140,11 @@ jobs:
       - name: Generate build matrix
         id: plan
         env:
-          INPUT_SCOPE: ${{ inputs.build_scope }}
-          INPUT_DEVICES: ${{ inputs.devices }}
+          INPUT_TARGET: ${{ inputs.target }}
           INPUT_MODE: ${{ inputs.build_mode }}
         run: |
           python3 .github/scripts/zwrt-build-plan.py plan \
-            --scope "$INPUT_SCOPE" \
-            --devices "$INPUT_DEVICES" \
+            --selector "$INPUT_TARGET" \
             --mode "$INPUT_MODE" \
             --github-output "$GITHUB_OUTPUT" \
             --github-summary "$GITHUB_STEP_SUMMARY"
@@ -106,8 +154,6 @@ jobs:
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 350
-    permissions:
-      contents: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
@@ -201,7 +247,6 @@ jobs:
           JOB_TARGET: ${{ matrix.target }}
           JOB_SUBTARGET: ${{ matrix.subtarget }}
           JOB_DEVICES: ${{ matrix.devices }}
-          INPUT_PLUGIN_PRESET: ${{ inputs.plugin_preset }}
           INPUT_EXTRA_PACKAGES: ${{ inputs.extra_packages }}
           INPUT_EXTRA_CONFIG: ${{ inputs.extra_config }}
           INPUT_ENABLE_CCACHE: ${{ inputs.enable_ccache }}
@@ -210,7 +255,6 @@ jobs:
             JOB_TARGET="$JOB_TARGET" \
             JOB_SUBTARGET="$JOB_SUBTARGET" \
             JOB_DEVICES="$JOB_DEVICES" \
-            INPUT_PLUGIN_PRESET="$INPUT_PLUGIN_PRESET" \
             INPUT_EXTRA_PACKAGES="$INPUT_EXTRA_PACKAGES" \
             INPUT_EXTRA_CONFIG="$INPUT_EXTRA_CONFIG" \
             INPUT_ENABLE_CCACHE="$INPUT_ENABLE_CCACHE" \
@@ -221,7 +265,6 @@ jobs:
                 --subtarget "$JOB_SUBTARGET" \
                 --devices "$JOB_DEVICES" \
                 --output .config \
-                --plugin-preset "$INPUT_PLUGIN_PRESET" \
                 --extra-packages "$INPUT_EXTRA_PACKAGES" \
                 --extra-config "$INPUT_EXTRA_CONFIG" \
                 --enable-ccache "$INPUT_ENABLE_CCACHE" \
@@ -357,9 +400,8 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
           SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
-          INPUT_SCOPE: ${{ inputs.build_scope }}
+          RESOLVED_SCOPE: ${{ needs.plan.outputs.resolved_scope }}
           INPUT_MODE: ${{ inputs.build_mode }}
-          INPUT_PLUGIN_PRESET: ${{ inputs.plugin_preset }}
         run: |
           python3 .github/scripts/zwrt-build-plan.py release-notes \
             --artifacts-dir downloaded-artifacts \
@@ -367,9 +409,8 @@ jobs:
             --notes-out release-meta/RELEASE_NOTES.md \
             --tag "$RELEASE_TAG" \
             --commit "$SHORT_SHA" \
-            --scope "$INPUT_SCOPE" \
-            --mode "$INPUT_MODE" \
-            --plugin-preset "$INPUT_PLUGIN_PRESET"
+            --scope "$RESOLVED_SCOPE" \
+            --mode "$INPUT_MODE"
           cat release-meta/RELEASE_NOTES.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create or update GitHub Release

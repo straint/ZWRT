@@ -116,17 +116,14 @@ make -j$(nproc)
 
 ## 五、GitHub Actions 云端编译
 
-仓库提供两个职责分离的云端编译入口（共享底层模板 [`.github/workflows/_build-core.yml`](../../.github/workflows/_build-core.yml) 与自动发现脚本 [`.github/scripts/zwrt-build-plan.py`](../../.github/scripts/zwrt-build-plan.py)），可在 GitHub **Actions** 页面按需手动触发：
+仓库提供统一的固件构建工作流 [`.github/workflows/build-firmware.yml`](../../.github/workflows/build-firmware.yml)（配合自动发现脚本 [`.github/scripts/zwrt-build-plan.py`](../../.github/scripts/zwrt-build-plan.py)），可在 GitHub **Actions → Build ZWRT Firmware → Run workflow** 中直接选择分组或单个机型编译：
 
-- **单机型构建（[`Build Single Device Firmware`](../../.github/workflows/build-device.yml)）**：
-  - 直接通过 `device` 下拉菜单选择全部 36 款机型（无需手输 slug），默认以官方标准 3 行 `.config` 编译单一机型。
-- **批量 / 发布构建（[`Build Batch / Release Firmware`](../../.github/workflows/build-batch.yml)）**：
-  - 通过 `build_scope` 下拉菜单选择预设分组：`verified_flashable`（全部可直刷机型）、`zte_routers`、`zte_pon_onus`、`zte_zx279133_all`、`zx279131_all`、`zx279128_all` 或 `all`（全平台全部机型）；
-  - `build_mode=auto`（默认）会将同平台多机型自动合并启用 `CONFIG_TARGET_MULTI_PROFILE=y` + `CONFIG_TARGET_PER_DEVICE_ROOTFS=y`，仅编译一次工具链与内核并保持各机型 RootFS 隔离；`per-device` 则按机型拆分独立并行 Job（上限 20 个）。
+- **统一无冲突选择器（`target`）**：同一个下拉菜单包含全部预设分组（`[GROUP] verified_flashable`、`zte_routers`、`zte_pon_onus`、`zte_zx279133_all`、`zx279131_all`、`zx279128_all`、`all`）以及全部 36 款单机型，不再存在范围与机型输入冲突。
+- **构建模式（`build_mode`，仅对分组生效）**：
+  - `auto`（默认）：同平台多机型自动合并启用 `CONFIG_TARGET_MULTI_PROFILE=y` + `CONFIG_TARGET_PER_DEVICE_ROOTFS=y`，仅编译一次工具链与内核并保持各机型 RootFS 隔离；
+  - `per-device`：按机型拆分独立并行 Job（上限 20 个）。
+- **默认官方最小配置**：已移除内置插件预设选项，默认严格按各机型官方最小 `.config` 构建；如有需要，仍可通过可选的 `extra_packages` / `extra_config` 手动追加软件包或配置行（如为 `skyworth_sk-d849n-cu` 追加 `kmod-mt7915e kmod-mt7916-firmware wpad-openssl zte-wlan-caldata`）。
 - **统一运行环境**：全部 Job 均使用 `ubuntu-latest`，构建阶段将主机名设为 `ubuntu`、以 `actions` 用户执行编译，并在 `.config` 中写入 `CONFIG_KERNEL_BUILD_USER="actions"` 与 `CONFIG_KERNEL_BUILD_DOMAIN="ubuntu"`。
-- **插件预设与自定义配置**：
-  - `plugin_preset`：`default`（官方默认）、`recommended`（追加 IPTV / Lumen / FwUpdate / AeroWRT / Audit）、`full`（追加全部常用内置插件，自动跳过跨平台不兼容包）；
-  - `extra_packages` / `extra_config`：可追加任意软件包名或自定义 `.config` 配置行（如为 `skyworth_sk-d849n-cu` 追加 `kmod-mt7915e kmod-mt7916-firmware wpad-openssl zte-wlan-caldata`）。
 - **产物与发布**：默认上传固件与 `sha256sums` 至 Actions Artifacts；勾选 `publish_release` 可自动汇总全平台产物并发布到 GitHub Releases。
 - **`SR7420` 可选外部文件**：如需在 Actions 中为 `zte_zxslc-sr7420` 生成 `sysupgrade.bin`，可在仓库 **Settings → Secrets and variables → Actions** 中配置 Base64 编码的 `SR7420_UBOOT_BIN_B64` 与 `SR7420_HEADER_BIN_B64`；未配置时会自动跳过，不影响其余机型构建。
 
