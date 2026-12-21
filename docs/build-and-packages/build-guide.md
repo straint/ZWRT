@@ -111,3 +111,23 @@ make -j$(nproc)
      ```
 3. **7 款 `IMAGES :=` 仅内存版机型说明**：
    - `cmcc_fxm6000`、`cmdc_dcmg150`、`star_sg651h`、`star_sg659hz`、`zte_g100s-17n3`、`zte_g7611v2` 及 `ruijie_t60g` 因尚待完成实机持久化升级、回退及 `zwrt-ppu-selftest` 闭环验收，`.mk` 中显式设置了 `IMAGES :=`，默认编译**仅输出 `*-initramfs.itb` 内存引导包**（不生成 `squashfs-sysupgrade.bin` 属正常设计）。
+
+---
+
+## 五、GitHub Actions 云端编译
+
+仓库提供统一的固件构建工作流 [`.github/workflows/build-firmware.yml`](../../.github/workflows/build-firmware.yml)（配合自动发现脚本 [`.github/scripts/zwrt-build-plan.py`](../../.github/scripts/zwrt-build-plan.py)），可在 GitHub **Actions → Build ZWRT Firmware → Run workflow** 中直接编译全部已入库机型：
+
+- **运行环境**：统一使用 `ubuntu-latest`，构建阶段将主机名设为 `ubuntu`、以 `actions` 用户执行编译，并在 `.config` 中写入 `CONFIG_KERNEL_BUILD_USER="actions"` 与 `CONFIG_KERNEL_BUILD_DOMAIN="ubuntu"`。
+- **选择机型范围（`build_scope`）**：
+  - `single_or_custom`：配合 `devices` 输入一个或多个机型 slug（逗号或空格分隔，如 `star_sg350h,zte_f7615mv3`）；
+  - 预设分组：`verified_flashable`（全部可直刷机型）、`zte_zx279133_all`、`zte_routers`、`zte_pon_onus`、`zx279131_all`、`zx279128_all`、`all`（全平台全部机型）。
+- **构建模式（`build_mode`）**：
+  - `auto`（默认）：同平台单机型自动使用标准 3 行 `.config`；同平台多机型自动合并启用 `CONFIG_TARGET_MULTI_PROFILE=y` + `CONFIG_TARGET_PER_DEVICE_ROOTFS=y`，仅编译一次工具链与内核并保持各机型 RootFS 隔离；
+  - `per-device`：按机型拆分为完全独立的并行 Job（单次上限 20 个）。
+- **插件预设与自定义配置**：
+  - `plugin_preset`：`default`（官方默认）、`recommended`（追加 IPTV / Lumen / FwUpdate / AeroWRT / Audit）、`full`（追加全部常用内置插件，自动跳过跨平台不兼容包）；
+  - `extra_packages` / `extra_config`：可追加任意软件包名或自定义 `.config` 配置行（如为 `skyworth_sk-d849n-cu` 追加 `kmod-mt7915e kmod-mt7916-firmware wpad-openssl zte-wlan-caldata`）。
+- **产物与发布**：默认上传固件与 `sha256sums` 至 Actions Artifacts；勾选 `publish_release` 可自动汇总全平台产物并发布到 GitHub Releases。
+- **`SR7420` 可选外部文件**：如需在 Actions 中为 `zte_zxslc-sr7420` 生成 `sysupgrade.bin`，可在仓库 **Settings → Secrets and variables → Actions** 中配置 Base64 编码的 `SR7420_UBOOT_BIN_B64` 与 `SR7420_HEADER_BIN_B64`；未配置时会自动跳过，不影响其余机型构建。
+

@@ -1,0 +1,469 @@
+name: Build ZWRT Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_scope:
+        description: 'Build scope / device preset'
+        type: choice
+        required: true
+        default: single_or_custom
+        options:
+          - single_or_custom
+          - verified_flashable
+          - zte_zx279133_all
+          - zte_routers
+          - zte_pon_onus
+          - zx279131_all
+          - zx279128_all
+          - all
+      devices:
+        description: 'Device slug(s) when build_scope=single_or_custom (comma/space separated, e.g. star_sg350h,zte_f7615mv3)'
+        type: string
+        required: false
+        default: 'star_sg350h'
+      build_mode:
+        description: 'auto: group by target/subtarget (multi-profile); per-device: 1 isolated job per device (max 20)'
+        type: choice
+        required: true
+        default: auto
+        options:
+          - auto
+          - per-device
+      plugin_preset:
+        description: 'Optional built-in ZWRT plugin preset'
+        type: choice
+        required: true
+        default: default
+        options:
+          - default
+          - recommended
+          - full
+      extra_packages:
+        description: 'Extra package names (comma/space separated, e.g. luci-app-zte-iptv luci-app-prism dae)'
+        type: string
+        required: false
+        default: ''
+      extra_config:
+        description: 'Extra .config lines (newline or ";" separated, e.g. CONFIG_PACKAGE_kmod-mt7915e=y)'
+        type: string
+        required: false
+        default: ''
+      enable_ccache:
+        description: 'Enable CCache + dl/ cache to speed up rebuilds'
+        type: boolean
+        required: false
+        default: true
+      publish_release:
+        description: 'Publish compiled firmware + sha256sums to GitHub Releases'
+        type: boolean
+        required: false
+        default: false
+      release_tag:
+        description: 'Custom GitHub Release tag (optional; auto-generated as zwrt-YYYYMMDD-<sha> if empty)'
+        type: string
+        required: false
+        default: ''
+      retention_days:
+        description: 'GitHub Actions artifact retention days'
+        type: choice
+        required: true
+        default: '14'
+        options:
+          - '7'
+          - '14'
+          - '30'
+          - '90'
+
+  workflow_call:
+    inputs:
+      build_scope:
+        description: 'Build scope / device preset'
+        type: string
+        required: false
+        default: single_or_custom
+      devices:
+        description: 'Device slug(s) when build_scope=single_or_custom'
+        type: string
+        required: false
+        default: 'star_sg350h'
+      build_mode:
+        description: 'Build mode: auto or per-device'
+        type: string
+        required: false
+        default: auto
+      plugin_preset:
+        description: 'Plugin preset: default, recommended, or full'
+        type: string
+        required: false
+        default: default
+      extra_packages:
+        description: 'Extra package names'
+        type: string
+        required: false
+        default: ''
+      extra_config:
+        description: 'Extra .config lines'
+        type: string
+        required: false
+        default: ''
+      enable_ccache:
+        description: 'Enable CCache + dl/ cache'
+        type: boolean
+        required: false
+        default: true
+      publish_release:
+        description: 'Publish firmware to GitHub Releases'
+        type: boolean
+        required: false
+        default: false
+      release_tag:
+        description: 'Custom GitHub Release tag'
+        type: string
+        required: false
+        default: ''
+      retention_days:
+        description: 'Artifact retention days'
+        type: string
+        required: false
+        default: '14'
+    secrets:
+      SR7420_UBOOT_BIN_B64:
+        required: false
+      SR7420_HEADER_BIN_B64:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-firmware-${{ inputs.build_scope }}-${{ inputs.devices }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan Firmware Matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      job_count: ${{ steps.plan.outputs.job_count }}
+      total_devices: ${{ steps.plan.outputs.total_devices }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve metadata & release tag
+        id: meta
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          SHORT_SHA=$(git rev-parse --short=8 HEAD)
+          DATE_STAMP=$(date -u +%Y%m%d)
+          TAG="${INPUT_RELEASE_TAG:-zwrt-${DATE_STAMP}-${SHORT_SHA}}"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved commit=${SHORT_SHA}, release_tag=${TAG}"
+
+      - name: Generate build matrix
+        id: plan
+        env:
+          INPUT_SCOPE: ${{ inputs.build_scope }}
+          INPUT_DEVICES: ${{ inputs.devices }}
+          INPUT_MODE: ${{ inputs.build_mode }}
+        run: |
+          python3 .github/scripts/zwrt-build-plan.py plan \
+            --scope "$INPUT_SCOPE" \
+            --devices "$INPUT_DEVICES" \
+            --mode "$INPUT_MODE" \
+            --github-output "$GITHUB_OUTPUT" \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Configure runner hostname (ubuntu) and build user (actions)
+        run: |
+          sudo hostnamectl set-hostname ubuntu
+          if ! grep -qE '^127\.0\.1\.1[[:space:]]+ubuntu(\s|$)' /etc/hosts; then
+            echo '127.0.1.1 ubuntu' | sudo tee -a /etc/hosts >/dev/null
+          fi
+          if ! id -u actions >/dev/null 2>&1; then
+            sudo useradd -m -s /bin/bash actions
+          fi
+          sudo usermod -aG sudo actions
+          echo 'actions ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/actions >/dev/null
+          sudo chmod 0440 /etc/sudoers.d/actions
+          echo "Hostname: $(hostname)"
+          echo "Build user: $(sudo -u actions -H whoami) ($(id actions))"
+
+      - name: Reclaim runner disk space
+        run: |
+          echo "=== Disk space before cleanup ==="
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/share/powershell
+          sudo apt-get clean
+          echo "=== Disk space after cleanup ==="
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install OpenWrt build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar file flex \
+            gawk gcc-multilib g++-multilib genisoimage gettext git gperf help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libdw-dev libelf-dev libglib2.0-dev libgmp3-dev \
+            libgnutls28-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
+            libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev lld llvm \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-docutils \
+            python3-pip python3-ply python3-pyelftools python3-setuptools qemu-utils \
+            re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs unzip \
+            upx-ucl wget xmlto xxd zlib1g-dev zstd
+
+      - name: Cache dl/ source tarballs
+        if: ${{ inputs.enable_ccache }}
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: zwrt-dl-${{ matrix.target }}-${{ matrix.subtarget }}-${{ hashFiles('feeds.conf.default', 'target/linux/generic/kernel-7.3') }}
+          restore-keys: |
+            zwrt-dl-${{ matrix.target }}-${{ matrix.subtarget }}-
+            zwrt-dl-
+
+      - name: Cache CCache
+        if: ${{ inputs.enable_ccache }}
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: zwrt-ccache-${{ matrix.target }}-${{ matrix.subtarget }}-${{ github.sha }}
+          restore-keys: |
+            zwrt-ccache-${{ matrix.target }}-${{ matrix.subtarget }}-
+
+      - name: Hand over workspace ownership to actions
+        run: |
+          mkdir -p dl .ccache
+          sudo chown -R actions:actions "$GITHUB_WORKSPACE"
+          sudo -u actions -H git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Update and install feeds (as actions@ubuntu)
+        run: |
+          sudo -u actions -H bash -euo pipefail -c '
+            cd "$1"
+            echo "Running feeds update/install as $(whoami)@$(hostname)"
+            ./scripts/feeds update -a
+            ./scripts/feeds install -a
+          ' _ "$GITHUB_WORKSPACE"
+
+      - name: Generate .config and run make defconfig (as actions@ubuntu)
+        env:
+          JOB_TARGET: ${{ matrix.target }}
+          JOB_SUBTARGET: ${{ matrix.subtarget }}
+          JOB_DEVICES: ${{ matrix.devices }}
+          INPUT_PLUGIN_PRESET: ${{ inputs.plugin_preset }}
+          INPUT_EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+          INPUT_EXTRA_CONFIG: ${{ inputs.extra_config }}
+          INPUT_ENABLE_CCACHE: ${{ inputs.enable_ccache }}
+        run: |
+          sudo -u actions -H env \
+            JOB_TARGET="$JOB_TARGET" \
+            JOB_SUBTARGET="$JOB_SUBTARGET" \
+            JOB_DEVICES="$JOB_DEVICES" \
+            INPUT_PLUGIN_PRESET="$INPUT_PLUGIN_PRESET" \
+            INPUT_EXTRA_PACKAGES="$INPUT_EXTRA_PACKAGES" \
+            INPUT_EXTRA_CONFIG="$INPUT_EXTRA_CONFIG" \
+            INPUT_ENABLE_CCACHE="$INPUT_ENABLE_CCACHE" \
+            bash -euo pipefail -c '
+              cd "$1"
+              python3 .github/scripts/zwrt-build-plan.py gen-config \
+                --target "$JOB_TARGET" \
+                --subtarget "$JOB_SUBTARGET" \
+                --devices "$JOB_DEVICES" \
+                --output .config \
+                --plugin-preset "$INPUT_PLUGIN_PRESET" \
+                --extra-packages "$INPUT_EXTRA_PACKAGES" \
+                --extra-config "$INPUT_EXTRA_CONFIG" \
+                --enable-ccache "$INPUT_ENABLE_CCACHE" \
+                --build-user actions \
+                --build-host ubuntu
+              echo "=== Generated seed .config ==="
+              cat .config
+              make defconfig
+              echo "=== Expanded target & kernel build identity check ==="
+              grep -E "^CONFIG_(TARGET_|KERNEL_BUILD_|CCACHE)" .config | head -n 60
+            ' _ "$GITHUB_WORKSPACE"
+
+      - name: Prepare optional SR7420 external boot blobs
+        id: sr7420
+        if: ${{ matrix.has_sr7420 }}
+        env:
+          SR7420_UBOOT_BIN_B64: ${{ secrets.SR7420_UBOOT_BIN_B64 }}
+          SR7420_HEADER_BIN_B64: ${{ secrets.SR7420_HEADER_BIN_B64 }}
+        run: |
+          if [ -n "$SR7420_UBOOT_BIN_B64" ] && [ -n "$SR7420_HEADER_BIN_B64" ]; then
+            BLOB_DIR="/tmp/sr7420-blobs"
+            sudo mkdir -p "$BLOB_DIR"
+            printf '%s' "$SR7420_UBOOT_BIN_B64" | base64 -d | sudo tee "${BLOB_DIR}/sr7420-uboot.bin" >/dev/null
+            printf '%s' "$SR7420_HEADER_BIN_B64" | base64 -d | sudo tee "${BLOB_DIR}/sr7420-header.bin" >/dev/null
+            sudo chown -R actions:actions "$BLOB_DIR"
+            sudo chmod 0600 "${BLOB_DIR}/sr7420-uboot.bin" "${BLOB_DIR}/sr7420-header.bin"
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "uboot_bin=${BLOB_DIR}/sr7420-uboot.bin" >> "$GITHUB_OUTPUT"
+            echo "header_bin=${BLOB_DIR}/sr7420-header.bin" >> "$GITHUB_OUTPUT"
+            echo "[OK] Decoded SR7420 external boot blobs from repository secrets."
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "uboot_bin=" >> "$GITHUB_OUTPUT"
+            echo "header_bin=" >> "$GITHUB_OUTPUT"
+            echo "[INFO] SR7420 secrets not configured; zte_zxslc-sr7420 will skip sysupgrade.bin per build-guide.md."
+          fi
+
+      - name: Download package sources (as actions@ubuntu)
+        run: |
+          sudo -u actions -H bash -euo pipefail -c '
+            cd "$1"
+            make download -j8 || make download -j1 V=s
+            find dl -maxdepth 1 -type f -size -1024c -exec ls -l {} \;
+          ' _ "$GITHUB_WORKSPACE"
+
+      - name: Compile firmware (as actions@ubuntu)
+        env:
+          SR7420_UBOOT_BIN: ${{ steps.sr7420.outputs.uboot_bin || '' }}
+          SR7420_HEADER_BIN: ${{ steps.sr7420.outputs.header_bin || '' }}
+        run: |
+          sudo -u actions -H env \
+            SR7420_UBOOT_BIN="$SR7420_UBOOT_BIN" \
+            SR7420_HEADER_BIN="$SR7420_HEADER_BIN" \
+            bash -euo pipefail -c '
+              cd "$1"
+              echo "Compiling as $(whoami)@$(hostname) with $(nproc) threads"
+              MAKE_EXTRA=()
+              if [ -n "${SR7420_UBOOT_BIN:-}" ] && [ -n "${SR7420_HEADER_BIN:-}" ]; then
+                MAKE_EXTRA+=(SR7420_UBOOT_BIN="$SR7420_UBOOT_BIN" SR7420_HEADER_BIN="$SR7420_HEADER_BIN")
+              fi
+              if ! make -j"$(nproc)" "${MAKE_EXTRA[@]}"; then
+                echo "::warning::Parallel build failed; re-running with -j1 V=s for diagnostics..."
+                make -j1 V=s "${MAKE_EXTRA[@]}"
+              fi
+            ' _ "$GITHUB_WORKSPACE"
+
+      - name: Collect firmware images and checksums (as actions@ubuntu)
+        env:
+          JOB_ID: ${{ matrix.job_id }}
+          JOB_TARGET: ${{ matrix.target }}
+          JOB_SUBTARGET: ${{ matrix.subtarget }}
+          JOB_DEVICES: ${{ matrix.devices }}
+          SR7420_PRESENT: ${{ steps.sr7420.outputs.present || 'false' }}
+        run: |
+          sudo -u actions -H env \
+            JOB_ID="$JOB_ID" \
+            JOB_TARGET="$JOB_TARGET" \
+            JOB_SUBTARGET="$JOB_SUBTARGET" \
+            JOB_DEVICES="$JOB_DEVICES" \
+            SR7420_PRESENT="$SR7420_PRESENT" \
+            bash -euo pipefail -c '
+              cd "$1"
+              python3 .github/scripts/zwrt-build-plan.py collect \
+                --target "$JOB_TARGET" \
+                --subtarget "$JOB_SUBTARGET" \
+                --devices "$JOB_DEVICES" \
+                --job-id "$JOB_ID" \
+                --out-dir "dist/${JOB_ID}" \
+                --sr7420-blobs-present "$SR7420_PRESENT"
+            ' _ "$GITHUB_WORKSPACE"
+
+      - name: Clean temporary blobs and restore workspace ownership
+        if: always()
+        run: |
+          sudo rm -rf /tmp/sr7420-blobs
+          sudo chown -R "$(id -un):$(id -gn)" "$GITHUB_WORKSPACE"
+
+      - name: Publish job summary
+        if: success()
+        env:
+          JOB_ID: ${{ matrix.job_id }}
+        run: |
+          cat "dist/${JOB_ID}/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-firmware-${{ matrix.job_id }}-${{ needs.plan.outputs.short_sha }}
+          path: dist/${{ matrix.job_id }}/
+          if-no-files-found: error
+          retention-days: ${{ fromJSON(inputs.retention_days) }}
+
+  release:
+    name: Publish GitHub Release
+    needs: [plan, build]
+    if: ${{ inputs.publish_release && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded-artifacts
+          pattern: zwrt-firmware-*
+
+      - name: Aggregate firmware assets and generate release notes
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+          INPUT_SCOPE: ${{ inputs.build_scope }}
+          INPUT_MODE: ${{ inputs.build_mode }}
+          INPUT_PLUGIN_PRESET: ${{ inputs.plugin_preset }}
+        run: |
+          python3 .github/scripts/zwrt-build-plan.py release-notes \
+            --artifacts-dir downloaded-artifacts \
+            --upload-dir release-upload \
+            --notes-out release-meta/RELEASE_NOTES.md \
+            --tag "$RELEASE_TAG" \
+            --commit "$SHORT_SHA" \
+            --scope "$INPUT_SCOPE" \
+            --mode "$INPUT_MODE" \
+            --plugin-preset "$INPUT_PLUGIN_PRESET"
+          cat release-meta/RELEASE_NOTES.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Updating existing release ${RELEASE_TAG}..."
+            gh release edit "$RELEASE_TAG" \
+              --title "ZWRT Firmware ${RELEASE_TAG}" \
+              --notes-file release-meta/RELEASE_NOTES.md
+            gh release upload "$RELEASE_TAG" release-upload/* --clobber
+          else
+            echo "Creating new release ${RELEASE_TAG}..."
+            gh release create "$RELEASE_TAG" release-upload/* \
+              --title "ZWRT Firmware ${RELEASE_TAG}" \
+              --notes-file release-meta/RELEASE_NOTES.md
+          fi

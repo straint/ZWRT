@@ -1,0 +1,777 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""ZWRT GitHub Actions build planner, .config generator, and artifact collector.
+
+Auto-discovers all device profiles across ZWRT targets (zte/zx279133,
+zx279131/generic, zx279128/generic) directly from target/linux/*/image/*.mk
+without requiring any static configs/ or *.defconfig files in the repository.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+TARGETS: tuple[tuple[str, str, str], ...] = (
+    ("zte", "zx279133", "target/linux/zte/image"),
+    ("zx279131", "generic", "target/linux/zx279131/image"),
+    ("zx279128", "generic", "target/linux/zx279128/image"),
+)
+
+DEV_BLOCK_RE = re.compile(
+    r"^define\s+Device/([A-Za-z0-9_-]+)\s*$(.*?)^endef\s*$",
+    re.MULTILINE | re.DOTALL,
+)
+DEV_REF_RE = re.compile(r"\$\(\s*Device/([A-Za-z0-9_-]+)\s*\)")
+TARGET_DEV_RE = re.compile(r"^\s*TARGET_DEVICES\s*\+=\s*(.+)$", re.MULTILINE)
+PKG_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
+CONFIG_LINE_RE = re.compile(r"^(?:CONFIG_[A-Za-z0-9_]+=.*|#\s*CONFIG_[A-Za-z0-9_]+\s+is not set)$")
+
+FIRMWARE_SUFFIXES: tuple[str, ...] = (
+    ".bin",
+    ".itb",
+    ".uImage",
+    ".img",
+    ".img.gz",
+    ".tar",
+    ".tar.gz",
+    ".ubi",
+    ".trx",
+    ".chk",
+)
+META_FILES: tuple[str, ...] = (
+    "profiles.json",
+    "config.buildinfo",
+    "feeds.buildinfo",
+    "version.buildinfo",
+)
+
+PLUGIN_PRESETS: dict[str, list[str]] = {
+    "default": [],
+    "recommended": [
+        "luci-app-zte-iptv",
+        "luci-app-lumen",
+        "luci-app-fwupdate",
+        "luci-theme-aerowrt",
+        "luci-app-zte-audit",
+    ],
+    "full": [
+        "luci-app-zte-iptv",
+        "luci-app-lumen",
+        "luci-app-fwupdate",
+        "luci-theme-aerowrt",
+        "luci-app-zte-audit",
+        "luci-app-prism",
+        "luci-app-flowproxy",
+        "luci-app-zmesh",
+        "luci-app-lxc",
+    ],
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class DeviceInfo:
+    target: str
+    subtarget: str
+    slug: str
+    title: str
+    dts: str
+    role: str
+    initramfs_only: bool
+    external_blobs: bool
+    mk_file: str
+
+
+def _parse_field(body: str, key: str) -> str:
+    m = re.search(rf"^[ \t]*{re.escape(key)}[ \t]*:=[ \t]*([^\n]*)$", body, re.MULTILINE)
+    return m.group(1).strip() if m else ""
+
+
+def _resolve_images_value(
+    name: str,
+    defined: dict[str, tuple[Path, str]],
+    seen: set[str] | None = None,
+) -> str | None:
+    seen = set() if seen is None else set(seen)
+    if name in seen or name not in defined:
+        return None
+    seen.add(name)
+    raw = defined[name][1]
+    # Last IMAGES := assignment inside this device block wins.
+    matches = list(re.finditer(r"^[ \t]*IMAGES[ \t]*:=[ \t]*([^\n]*)$", raw, re.MULTILINE))
+    if matches:
+        val = matches[-1].group(1).split("#", 1)[0].strip()
+        return val
+    # Otherwise inspect inherited templates in reverse order.
+    for parent in reversed(DEV_REF_RE.findall(raw)):
+        val = _resolve_images_value(parent, defined, seen)
+        if val is not None:
+            return val
+    return None
+
+
+def _expand_body(
+    name: str,
+    defined: dict[str, tuple[Path, str]],
+    seen: set[str] | None = None,
+) -> str:
+    seen = set() if seen is None else set(seen)
+    if name in seen or name not in defined:
+        return ""
+    seen.add(name)
+    raw = defined[name][1]
+    parts = [raw]
+    for parent in DEV_REF_RE.findall(raw):
+        parts.append(_expand_body(parent, defined, seen))
+    return "\n".join(parts)
+
+
+def discover_devices(root: Path = ROOT) -> list[DeviceInfo]:
+    devices: list[DeviceInfo] = []
+    for target, subtarget, rel_img_dir in TARGETS:
+        img_dir = root / rel_img_dir
+        if not img_dir.is_dir():
+            continue
+
+        mk_files: list[Path] = []
+        top_makefile = img_dir / "Makefile"
+        if top_makefile.is_file():
+            mk_files.append(top_makefile)
+        mk_files.extend(
+            p for p in sorted(img_dir.rglob("*.mk")) if p.name != "Makefile"
+        )
+
+        defined: dict[str, tuple[Path, str]] = {}
+        target_slugs: list[str] = []
+        seen_slugs: set[str] = set()
+
+        for mk in mk_files:
+            txt = mk.read_text(encoding="utf-8", errors="ignore")
+            for m in DEV_BLOCK_RE.finditer(txt):
+                defined[m.group(1)] = (mk, m.group(2))
+            for m in TARGET_DEV_RE.finditer(txt):
+                for tok in m.group(1).split():
+                    if tok not in seen_slugs:
+                        seen_slugs.add(tok)
+                        target_slugs.append(tok)
+
+        for slug in sorted(target_slugs):
+            if slug not in defined:
+                continue
+            mk_path, own_body = defined[slug]
+            full_body = _expand_body(slug, defined)
+
+            title = _parse_field(own_body, "DEVICE_TITLE")
+            if not title:
+                vendor = _parse_field(own_body, "DEVICE_VENDOR") or _parse_field(full_body, "DEVICE_VENDOR")
+                model = _parse_field(own_body, "DEVICE_MODEL")
+                variant = _parse_field(own_body, "DEVICE_VARIANT")
+                title = " ".join(part for part in (vendor, model, variant) if part).strip() or slug
+
+            dts = _parse_field(own_body, "DEVICE_DTS") or _parse_field(full_body, "DEVICE_DTS")
+
+            if target == "zte":
+                if "ZTE_SR1010_COMMON_PACKAGES" in full_body or "kmod-zte-rtl8372n" in full_body:
+                    role = "router"
+                elif (
+                    "Device/zte-xgpon-onu" in full_body
+                    or "ZTE_ONU_COMMON_PACKAGES" in full_body
+                    or "kmod-zte-npu-pon" in full_body
+                ):
+                    role = "pon-onu"
+                else:
+                    role = "other"
+            elif target == "zx279131":
+                role = "pon-onu"
+            else:
+                role = "router"
+
+            images_val = _resolve_images_value(slug, defined)
+            initramfs_only = not bool(images_val)
+            external_blobs = "SR7420_UBOOT_BIN" in own_body
+
+            devices.append(
+                DeviceInfo(
+                    target=target,
+                    subtarget=subtarget,
+                    slug=slug,
+                    title=title,
+                    dts=dts,
+                    role=role,
+                    initramfs_only=initramfs_only,
+                    external_blobs=external_blobs,
+                    mk_file=str(mk_path.relative_to(root)),
+                )
+            )
+    return devices
+
+
+def _split_tokens(raw: str) -> list[str]:
+    return [tok.strip() for tok in re.split(r"[\s,;]+", raw or "") if tok.strip()]
+
+
+def _sanitize_id(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-")
+
+
+def _append_file(path: str | None, content: str) -> None:
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(content)
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    devices = discover_devices()
+    if args.json:
+        print(json.dumps([dataclasses.asdict(d) for d in devices], indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"Discovered {len(devices)} ZWRT device profile(s):\n")
+    print(f"{'Target/Subtarget':20s} {'Slug':26s} {'Role':10s} {'Type':15s} {'Title'}")
+    print("-" * 105)
+    for d in devices:
+        kind = "initramfs-only" if d.initramfs_only else ("ext-blobs" if d.external_blobs else "sysupgrade")
+        print(f"{d.target + '/' + d.subtarget:20s} {d.slug:26s} {d.role:10s} {kind:15s} {d.title}")
+    return 0
+
+
+def _select_devices(all_devices: list[DeviceInfo], scope: str, raw_devices: str) -> list[DeviceInfo]:
+    by_slug = {d.slug: d for d in all_devices}
+
+    if scope == "single_or_custom":
+        requested = _split_tokens(raw_devices)
+        if not requested:
+            raise ValueError("build_scope=single_or_custom requires a non-empty `devices` input.")
+        unknown = [s for s in requested if s not in by_slug]
+        if unknown:
+            avail_lines = []
+            for t, st, _ in TARGETS:
+                slugs = [d.slug for d in all_devices if d.target == t and d.subtarget == st]
+                avail_lines.append(f"  - {t}/{st} ({len(slugs)}): {', '.join(slugs)}")
+            raise ValueError(
+                f"Unknown device slug(s): {', '.join(unknown)}\n"
+                f"Available device slugs:\n" + "\n".join(avail_lines)
+            )
+        selected: list[DeviceInfo] = []
+        seen: set[str] = set()
+        for slug in requested:
+            if slug not in seen:
+                seen.add(slug)
+                selected.append(by_slug[slug])
+        return selected
+
+    if scope == "verified_flashable":
+        return [d for d in all_devices if not d.initramfs_only]
+    if scope == "zte_zx279133_all":
+        return [d for d in all_devices if d.target == "zte"]
+    if scope == "zte_routers":
+        return [d for d in all_devices if d.target == "zte" and d.role == "router"]
+    if scope == "zte_pon_onus":
+        return [d for d in all_devices if d.target == "zte" and d.role == "pon-onu"]
+    if scope == "zx279131_all":
+        return [d for d in all_devices if d.target == "zx279131"]
+    if scope == "zx279128_all":
+        return [d for d in all_devices if d.target == "zx279128"]
+    if scope == "all":
+        return list(all_devices)
+
+    raise ValueError(f"Unsupported build_scope: {scope}")
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    all_devices = discover_devices()
+    try:
+        selected = _select_devices(all_devices, args.scope, args.devices)
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+    if not selected:
+        print(f"[ERROR] No devices matched build_scope={args.scope!r}", file=sys.stderr)
+        return 1
+
+    include: list[dict[str, object]] = []
+    if args.mode == "per-device":
+        if len(selected) > args.max_jobs:
+            print(
+                f"[ERROR] build_mode=per-device selected {len(selected)} devices, "
+                f"exceeding the safety cap of {args.max_jobs} concurrent jobs. "
+                f"Use build_mode=auto (grouped multi-profile per target) or narrow the device list.",
+                file=sys.stderr,
+            )
+            return 1
+        for d in selected:
+            include.append(
+                {
+                    "job_id": _sanitize_id(f"{d.target}-{d.subtarget}-{d.slug}"),
+                    "label": f"{d.title} ({d.slug})",
+                    "target": d.target,
+                    "subtarget": d.subtarget,
+                    "profile_mode": "single",
+                    "devices": d.slug,
+                    "device_count": 1,
+                    "has_sr7420": d.external_blobs,
+                }
+            )
+    elif args.mode == "auto":
+        grouped: dict[tuple[str, str], list[DeviceInfo]] = {}
+        for d in selected:
+            grouped.setdefault((d.target, d.subtarget), []).append(d)
+        for (target, subtarget), devs in grouped.items():
+            if len(devs) == 1:
+                d = devs[0]
+                include.append(
+                    {
+                        "job_id": _sanitize_id(f"{target}-{subtarget}-{d.slug}"),
+                        "label": f"{d.title} ({d.slug})",
+                        "target": target,
+                        "subtarget": subtarget,
+                        "profile_mode": "single",
+                        "devices": d.slug,
+                        "device_count": 1,
+                        "has_sr7420": d.external_blobs,
+                    }
+                )
+            else:
+                scope_tag = "custom" if args.scope == "single_or_custom" else args.scope
+                include.append(
+                    {
+                        "job_id": _sanitize_id(f"{target}-{subtarget}-{scope_tag}"),
+                        "label": f"{target}/{subtarget} ({len(devs)} devices)",
+                        "target": target,
+                        "subtarget": subtarget,
+                        "profile_mode": "multi",
+                        "devices": ",".join(d.slug for d in devs),
+                        "device_count": len(devs),
+                        "has_sr7420": any(d.external_blobs for d in devs),
+                    }
+                )
+    else:
+        print(f"[ERROR] Unsupported build_mode: {args.mode}", file=sys.stderr)
+        return 1
+
+    matrix_obj = {"include": include}
+    matrix_json = json.dumps(matrix_obj, separators=(",", ":"))
+
+    _append_file(
+        args.github_output,
+        f"matrix={matrix_json}\n"
+        f"job_count={len(include)}\n"
+        f"total_devices={len(selected)}\n",
+    )
+
+    summary_lines = [
+        "### ZWRT Firmware Build Plan",
+        f"- **Scope**: `{args.scope}`",
+        f"- **Build Mode**: `{args.mode}`",
+        f"- **Selected Devices**: `{len(selected)}` across `{len(include)}` job(s)",
+        "",
+        "| Job ID | Target | Mode | Count | Devices |",
+        "| :--- | :--- | :--- | ---: | :--- |",
+    ]
+    for item in include:
+        dev_str = str(item["devices"])
+        if len(dev_str) > 90:
+            dev_list = dev_str.split(",")
+            dev_display = f"`{', '.join(dev_list[:4])}` ... (+{len(dev_list) - 4} more)"
+        else:
+            dev_display = f"`{dev_str}`"
+        summary_lines.append(
+            f"| `{item['job_id']}` | `{item['target']}/{item['subtarget']}` | "
+            f"`{item['profile_mode']}` | {item['device_count']} | {dev_display} |"
+        )
+    summary_lines.append("")
+    _append_file(args.github_summary, "\n".join(summary_lines) + "\n")
+
+    print(json.dumps(matrix_obj, indent=2))
+    return 0
+
+
+def _is_package_compatible(pkg: str, target: str, subtarget: str) -> tuple[bool, str]:
+    if pkg == "luci-app-zte-audit" and not (target == "zte" and subtarget == "zx279133"):
+        return False, f"requires TARGET_zte_zx279133 (current: {target}/{subtarget})"
+    if pkg == "luci-app-lxc" and target == "zx279128":
+        return False, "skipped on 128 MiB RAM zx279128 target by preset"
+    return True, ""
+
+
+def cmd_gen_config(args: argparse.Namespace) -> int:
+    all_devices = discover_devices()
+    by_slug = {d.slug: d for d in all_devices}
+
+    slugs = _split_tokens(args.devices)
+    if not slugs:
+        print("[ERROR] --devices must contain at least one device slug.", file=sys.stderr)
+        return 1
+
+    for s in slugs:
+        if s not in by_slug:
+            print(f"[ERROR] Unknown device slug: {s}", file=sys.stderr)
+            return 1
+        d = by_slug[s]
+        if d.target != args.target or d.subtarget != args.subtarget:
+            print(
+                f"[ERROR] Device {s} belongs to {d.target}/{d.subtarget}, "
+                f"not {args.target}/{args.subtarget}.",
+                file=sys.stderr,
+            )
+            return 1
+
+    if args.plugin_preset not in PLUGIN_PRESETS:
+        print(f"[ERROR] Unknown plugin_preset: {args.plugin_preset}", file=sys.stderr)
+        return 1
+
+    lines: list[str] = [
+        f"# Auto-generated by .github/scripts/zwrt-build-plan.py",
+        f"# Target: {args.target}/{args.subtarget} | Devices: {', '.join(slugs)}",
+        f"CONFIG_TARGET_{args.target}=y",
+        f"CONFIG_TARGET_{args.target}_{args.subtarget}=y",
+    ]
+
+    if len(slugs) == 1:
+        lines.append(f"CONFIG_TARGET_{args.target}_{args.subtarget}_DEVICE_{slugs[0]}=y")
+    else:
+        lines.append("CONFIG_TARGET_MULTI_PROFILE=y")
+        lines.append("CONFIG_TARGET_PER_DEVICE_ROOTFS=y")
+        for s in slugs:
+            lines.append(f"CONFIG_TARGET_DEVICE_{args.target}_{args.subtarget}_DEVICE_{s}=y")
+            lines.append(f'CONFIG_TARGET_DEVICE_PACKAGES_{args.target}_{args.subtarget}_DEVICE_{s}=""')
+        if args.target in ("zte", "zx279131"):
+            lines.append("CONFIG_TARGET_ROOTFS_INITRAMFS=y")
+            lines.append("CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y")
+
+    # Kernel build identity (visible in uname -a / /proc/version)
+    lines.append(f'CONFIG_KERNEL_BUILD_USER="{args.build_user}"')
+    lines.append(f'CONFIG_KERNEL_BUILD_DOMAIN="{args.build_host}"')
+
+    if str(args.enable_ccache).lower() in ("1", "true", "yes", "on"):
+        lines.append("CONFIG_DEVEL=y")
+        lines.append("CONFIG_CCACHE=y")
+
+    # Plugin preset packages (with target compatibility filtering)
+    selected_pkgs: list[str] = []
+    seen_pkgs: set[str] = set()
+    for pkg in PLUGIN_PRESETS[args.plugin_preset]:
+        ok, reason = _is_package_compatible(pkg, args.target, args.subtarget)
+        if not ok:
+            print(f"[INFO] Skipping preset package `{pkg}`: {reason}")
+            continue
+        if pkg not in seen_pkgs:
+            seen_pkgs.add(pkg)
+            selected_pkgs.append(pkg)
+
+    # User-specified extra packages
+    for pkg in _split_tokens(args.extra_packages):
+        if not PKG_TOKEN_RE.match(pkg):
+            print(f"[ERROR] Invalid package name in extra_packages: {pkg!r}", file=sys.stderr)
+            return 1
+        if pkg not in seen_pkgs:
+            seen_pkgs.add(pkg)
+            selected_pkgs.append(pkg)
+
+    if selected_pkgs:
+        lines.append("# Optional / extra packages")
+        for pkg in selected_pkgs:
+            lines.append(f"CONFIG_PACKAGE_{pkg}=y")
+
+    # Raw extra .config lines (supports newline or semicolon separated entries)
+    extra_raw = (args.extra_config or "").strip()
+    if extra_raw:
+        extra_lines: list[str] = []
+        for chunk in extra_raw.splitlines():
+            for part in chunk.split(";"):
+                entry = part.strip()
+                if not entry:
+                    continue
+                if not CONFIG_LINE_RE.match(entry):
+                    print(
+                        f"[ERROR] Malformed line in extra_config: {entry!r} "
+                        f"(expected CONFIG_FOO=... or '# CONFIG_FOO is not set')",
+                        file=sys.stderr,
+                    )
+                    return 1
+                extra_lines.append(entry)
+        if extra_lines:
+            lines.append("# User extra_config fragment")
+            lines.extend(extra_lines)
+
+    out_path = Path(args.output)
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"[OK] Wrote {out_path} ({len(lines)} lines) for {args.target}/{args.subtarget} ({len(slugs)} device(s)).")
+    return 0
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _is_firmware_file(name: str) -> bool:
+    return any(name.endswith(sfx) for sfx in FIRMWARE_SUFFIXES)
+
+
+def _fmt_size(nbytes: int) -> str:
+    return f"{nbytes / (1024 * 1024):.2f} MiB"
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    all_devices = discover_devices()
+    by_slug = {d.slug: d for d in all_devices}
+    slugs = _split_tokens(args.devices)
+
+    bin_dir = Path(args.bin_dir) if args.bin_dir else ROOT / "bin" / "targets" / args.target / args.subtarget
+    out_dir = Path(args.out_dir)
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if not bin_dir.is_dir():
+        print(f"[ERROR] Build output directory not found: {bin_dir}", file=sys.stderr)
+        return 1
+
+    fw_entries: list[dict[str, object]] = []
+    meta_copied: list[str] = []
+
+    for entry in sorted(bin_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        if _is_firmware_file(entry.name):
+            dst = out_dir / entry.name
+            shutil.copy2(entry, dst)
+            digest = _sha256_file(dst)
+            size = dst.stat().st_size
+            fw_entries.append(
+                {
+                    "name": entry.name,
+                    "size": size,
+                    "sha256": digest,
+                }
+            )
+        elif entry.name in META_FILES:
+            shutil.copy2(entry, out_dir / entry.name)
+            meta_copied.append(entry.name)
+
+    if not fw_entries:
+        print(f"[ERROR] No firmware image files found in {bin_dir}", file=sys.stderr)
+        return 1
+
+    sha_lines = [f"{item['sha256']}  {item['name']}" for item in fw_entries]
+    (out_dir / "sha256sums").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
+
+    notes: list[str] = []
+    sr7420_blobs = str(args.sr7420_blobs_present).lower() in ("1", "true", "yes", "on")
+    if "zte_zxslc-sr7420" in slugs and not sr7420_blobs:
+        notes.append(
+            "`zte_zxslc-sr7420`: 未配置 `SR7420_UBOOT_BIN_B64` / `SR7420_HEADER_BIN_B64` Secrets，"
+            "按官方规则跳过 `sysupgrade.bin`，仅产出 `initramfs`。"
+        )
+    ram_only = [s for s in slugs if s in by_slug and by_slug[s].initramfs_only]
+    if ram_only:
+        notes.append(
+            f"仅内存版机型（`IMAGES :=`）：`{', '.join(ram_only)}` 默认仅输出 `initramfs` 内存测试包。"
+        )
+
+    manifest = {
+        "job_id": args.job_id,
+        "target": args.target,
+        "subtarget": args.subtarget,
+        "devices": slugs,
+        "firmware": fw_entries,
+        "metadata_files": meta_copied,
+        "notes": notes,
+    }
+    (out_dir / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    summary_lines = [
+        f"### Build Output: `{args.job_id}` (`{args.target}/{args.subtarget}`)",
+        f"- **Devices ({len(slugs)})**: `{', '.join(slugs)}`",
+        f"- **Firmware Files**: `{len(fw_entries)}`",
+        "",
+        "| File | Size | SHA-256 (prefix) |",
+        "| :--- | ---: | :--- |",
+    ]
+    for item in fw_entries:
+        summary_lines.append(
+            f"| `{item['name']}` | {_fmt_size(int(item['size']))} | `{str(item['sha256'])[:16]}...` |"
+        )
+    if notes:
+        summary_lines.append("")
+        for note in notes:
+            summary_lines.append(f"> **Note**: {note}")
+    summary_md = "\n".join(summary_lines) + "\n"
+    (out_dir / "summary.md").write_text(summary_md, encoding="utf-8")
+
+    if args.summary_out:
+        _append_file(args.summary_out, summary_md + "\n")
+
+    print(f"[OK] Collected {len(fw_entries)} firmware file(s) into {out_dir}")
+    return 0
+
+
+def cmd_release_notes(args: argparse.Namespace) -> int:
+    artifacts_dir = Path(args.artifacts_dir)
+    upload_dir = Path(args.upload_dir)
+    if upload_dir.exists():
+        shutil.rmtree(upload_dir)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    manifests = sorted(artifacts_dir.rglob("manifest.json"))
+    if not manifests:
+        print(f"[ERROR] No manifest.json files found under {artifacts_dir}", file=sys.stderr)
+        return 1
+
+    all_sha: list[tuple[str, str]] = []
+    seen_files: set[str] = set()
+    sections: list[str] = []
+    all_notes: list[str] = []
+    total_fw = 0
+
+    for mf_path in manifests:
+        mf = json.loads(mf_path.read_text(encoding="utf-8"))
+        src_dir = mf_path.parent
+        job_id = mf["job_id"]
+        target = mf["target"]
+        subtarget = mf["subtarget"]
+        devices = mf["devices"]
+        fw_list = mf["firmware"]
+
+        sections.append(f"### `{target}/{subtarget}` (`{job_id}`)")
+        sections.append(f"- **Devices ({len(devices)})**: `{', '.join(devices)}`")
+        sections.append("")
+        sections.append("| File | Size | SHA-256 |")
+        sections.append("| :--- | ---: | :--- |")
+
+        for item in fw_list:
+            name = str(item["name"])
+            digest = str(item["sha256"])
+            size = int(item["size"])
+            src_file = src_dir / name
+            if not src_file.is_file():
+                continue
+            dst_name = name
+            if dst_name in seen_files:
+                dst_name = f"{job_id}-{name}"
+            seen_files.add(dst_name)
+            shutil.copy2(src_file, upload_dir / dst_name)
+            all_sha.append((digest, dst_name))
+            total_fw += 1
+            sections.append(f"| `{dst_name}` | {_fmt_size(size)} | `{digest[:16]}...` |")
+
+        sections.append("")
+        for n in mf.get("notes", []):
+            if n not in all_notes:
+                all_notes.append(n)
+
+    if total_fw == 0:
+        print("[ERROR] No firmware files collected for release.", file=sys.stderr)
+        return 1
+
+    all_sha.sort(key=lambda pair: pair[1])
+    sha_txt = "\n".join(f"{digest}  {name}" for digest, name in all_sha) + "\n"
+    (upload_dir / "sha256sums.txt").write_text(sha_txt, encoding="utf-8")
+
+    header_lines = [
+        f"## ZWRT Firmware Release (`{args.tag}`)",
+        "",
+        f"- **Commit**: `{args.commit}`",
+        f"- **Scope**: `{args.scope}` (`{args.mode}`)",
+        f"- **Plugin Preset**: `{args.plugin_preset}`",
+        f"- **Total Firmware Files**: `{total_fw}`",
+        "- **Build Identity**: `actions@ubuntu`",
+        "",
+        "> **刷机安全提醒**：首次刷机请务必先阅读仓库中的 `docs/flashing/README.md`，严禁擦写原厂校准分区。",
+        "",
+    ]
+    if all_notes:
+        header_lines.append("### 注意事项")
+        for n in all_notes:
+            header_lines.append(f"- {n}")
+        header_lines.append("")
+
+    notes_content = "\n".join(header_lines + sections)
+    notes_path = Path(args.notes_out)
+    notes_path.parent.mkdir(parents=True, exist_ok=True)
+    notes_path.write_text(notes_content, encoding="utf-8")
+    print(f"[OK] Prepared {total_fw} release asset(s) + sha256sums.txt in {upload_dir}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="ZWRT GitHub Actions firmware build helper")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_list = sub.add_parser("list", help="List all auto-discovered ZWRT device profiles")
+    p_list.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_list.set_defaults(func=cmd_list)
+
+    p_plan = sub.add_parser("plan", help="Resolve build scope/devices into GitHub Actions matrix JSON")
+    p_plan.add_argument("--scope", required=True)
+    p_plan.add_argument("--devices", default="")
+    p_plan.add_argument("--mode", default="auto", choices=["auto", "per-device"])
+    p_plan.add_argument("--max-jobs", type=int, default=20)
+    p_plan.add_argument("--github-output", default=None)
+    p_plan.add_argument("--github-summary", default=None)
+    p_plan.set_defaults(func=cmd_plan)
+
+    p_cfg = sub.add_parser("gen-config", help="Generate .config for a build job")
+    p_cfg.add_argument("--target", required=True)
+    p_cfg.add_argument("--subtarget", required=True)
+    p_cfg.add_argument("--devices", required=True)
+    p_cfg.add_argument("--output", default=".config")
+    p_cfg.add_argument("--plugin-preset", default="default", choices=list(PLUGIN_PRESETS.keys()))
+    p_cfg.add_argument("--extra-packages", default="")
+    p_cfg.add_argument("--extra-config", default="")
+    p_cfg.add_argument("--enable-ccache", default="true")
+    p_cfg.add_argument("--build-user", default="actions")
+    p_cfg.add_argument("--build-host", default="ubuntu")
+    p_cfg.set_defaults(func=cmd_gen_config)
+
+    p_col = sub.add_parser("collect", help="Collect firmware artifacts and write sha256sums/manifest")
+    p_col.add_argument("--target", required=True)
+    p_col.add_argument("--subtarget", required=True)
+    p_col.add_argument("--devices", required=True)
+    p_col.add_argument("--job-id", required=True)
+    p_col.add_argument("--bin-dir", default=None)
+    p_col.add_argument("--out-dir", required=True)
+    p_col.add_argument("--sr7420-blobs-present", default="false")
+    p_col.add_argument("--summary-out", default=None)
+    p_col.set_defaults(func=cmd_collect)
+
+    p_rel = sub.add_parser("release-notes", help="Merge downloaded artifacts into release assets and notes")
+    p_rel.add_argument("--artifacts-dir", required=True)
+    p_rel.add_argument("--upload-dir", required=True)
+    p_rel.add_argument("--notes-out", required=True)
+    p_rel.add_argument("--tag", required=True)
+    p_rel.add_argument("--commit", required=True)
+    p_rel.add_argument("--scope", required=True)
+    p_rel.add_argument("--mode", required=True)
+    p_rel.add_argument("--plugin-preset", required=True)
+    p_rel.set_defaults(func=cmd_release_notes)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
