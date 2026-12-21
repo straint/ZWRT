@@ -219,6 +219,12 @@ def _split_tokens(raw: str) -> list[str]:
     return [tok.strip() for tok in re.split(r"[\s,;]+", raw or "") if tok.strip()]
 
 
+def _parse_device_slugs(raw: str) -> list[str]:
+    """Parse device slug(s), stripping optional dropdown labels like `slug (Model Name)`."""
+    cleaned = re.sub(r"\([^)]*\)", "", raw or "")
+    return _split_tokens(cleaned)
+
+
 def _sanitize_id(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-")
 
@@ -249,7 +255,7 @@ def _select_devices(all_devices: list[DeviceInfo], scope: str, raw_devices: str)
     by_slug = {d.slug: d for d in all_devices}
 
     if scope == "single_or_custom":
-        requested = _split_tokens(raw_devices)
+        requested = _parse_device_slugs(raw_devices)
         if not requested:
             raise ValueError("build_scope=single_or_custom requires a non-empty `devices` input.")
         unknown = [s for s in requested if s not in by_slug]
@@ -409,7 +415,7 @@ def cmd_gen_config(args: argparse.Namespace) -> int:
     all_devices = discover_devices()
     by_slug = {d.slug: d for d in all_devices}
 
-    slugs = _split_tokens(args.devices)
+    slugs = _parse_device_slugs(args.devices)
     if not slugs:
         print("[ERROR] --devices must contain at least one device slug.", file=sys.stderr)
         return 1
@@ -530,7 +536,7 @@ def _fmt_size(nbytes: int) -> str:
 def cmd_collect(args: argparse.Namespace) -> int:
     all_devices = discover_devices()
     by_slug = {d.slug: d for d in all_devices}
-    slugs = _split_tokens(args.devices)
+    slugs = _parse_device_slugs(args.devices)
 
     bin_dir = Path(args.bin_dir) if args.bin_dir else ROOT / "bin" / "targets" / args.target / args.subtarget
     out_dir = Path(args.out_dir)

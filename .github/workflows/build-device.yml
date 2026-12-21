@@ -1,0 +1,121 @@
+name: Build Single Device Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: 'Select target device model'
+        type: choice
+        required: true
+        default: 'star_sg350h (STAR SG350H)'
+        options:
+          # Routers (zte/zx279133)
+          - 'zte_zxslc-sr1010 (ZTE ZXSLC SR1010)'
+          - 'zte_zxslc-sr1010-max (ZTE ZXSLC SR1010 Max)'
+          - 'zte_zxslc-sr7420 (ZTE ZXSLC SR7420 / BE7200 MAX)'
+          # Verified / Flashable PON ONUs & FTTR (zte/zx279133 & zx279132)
+          - 'star_sg350h (STAR SG350H)'
+          - 'cmdc_hx5-9salite (CMDC HX5-9saLite)'
+          - 'cmdc_hx5-fm1pro (CMDC HX5-FM1Pro - ZX279132 Syzygy)'
+          - 'skyworth_sk-d840n (Skyworth SK-D840N)'
+          - 'skyworth_sk-d841n (Skyworth SK-D841N)'
+          - 'skyworth_sk-d847n (Skyworth SK-D847N)'
+          - 'skyworth_sk-d849n-cu (Skyworth SK-D849N CU)'
+          - 'zte_f7005mv3 (ZTE ZXHN F7005MV3)'
+          - 'zte_f7005tv3 (ZTE ZXHN F7005TV3)'
+          - 'zte_f7015mv3 (ZTE ZXHN F7015MV3)'
+          - 'zte_f7015tv3 (ZTE ZXHN F7015TV3)'
+          - 'zte_f7015uv3b (ZTE ZXHN F7015UV3b)'
+          - 'zte_f7615mv3 (ZTE ZXHN F7615MV3)'
+          - 'zte_f7615mv30 (ZTE ZXHN F7615MV30)'
+          - 'zte_f7615uv3b (ZTE ZXHN F7615UV3b)'
+          - 'zte_g7606v6 (ZTE ZXHN G7606V6)'
+          - 'zte_g7615 (ZTE ZXHN G7615 - ZX279132 Syzygy)'
+          - 'zte_g7615a (ZTE ZXHN G7615A - ZX279132 Syzygy)'
+          - 'zte_g7615av5 (ZTE ZXHN G7615AV5)'
+          - 'zte_g7615v2 (ZTE ZXHN G7615V2)'
+          - 'zte_g7715v5 (ZTE ZXHN G7715V5)'
+          - 'zte_hx5_fm1pro (ZTE ZXHN HX5-FM1Pro - ZX279132)'
+          # Initramfs-only PON ONUs (zte/zx279133)
+          - 'cmcc_fxm6000 (CMCC FXM6000 - initramfs only)'
+          - 'cmdc_dcmg150 (CMDC DCMG150 - initramfs only)'
+          - 'star_sg651h (STAR SG651H - initramfs only)'
+          - 'star_sg659hz (STAR SG659HZ - initramfs only)'
+          - 'zte_g100s-17n3 (ZTE ZXEN G100S/G100P-17N3 512M - initramfs only)'
+          - 'zte_g7611v2 (ZTE ZXHN G7611V2 - initramfs only)'
+          # ZX279131 platform (initramfs only)
+          - 'ruijie_t60g (Ruijie T60G - zx279131 initramfs only)'
+          - 'zte_f4610u (ZTE ZXHN F4610U - zx279131 initramfs only)'
+          - 'zte_f7610m0 (ZTE ZXHN F7610M0 - zx279131 initramfs only)'
+          - 'zte_f7610u (ZTE ZXHN F7610U - zx279131 initramfs only)'
+          # ZX279128 platform
+          - 'zte_zxhn-z500 (ZTE ZXHN Z500 - zx279128)'
+      plugin_preset:
+        description: 'Optional built-in ZWRT plugin preset'
+        type: choice
+        required: true
+        default: default
+        options:
+          - default
+          - recommended
+          - full
+      extra_packages:
+        description: 'Extra package names (comma/space separated, e.g. luci-app-zte-iptv luci-app-prism dae)'
+        type: string
+        required: false
+        default: ''
+      extra_config:
+        description: 'Extra .config lines (newline or ";" separated, e.g. CONFIG_PACKAGE_kmod-mt7915e=y)'
+        type: string
+        required: false
+        default: ''
+      enable_ccache:
+        description: 'Enable CCache + dl/ cache to speed up rebuilds'
+        type: boolean
+        required: false
+        default: true
+      publish_release:
+        description: 'Publish compiled firmware + sha256sums to GitHub Releases'
+        type: boolean
+        required: false
+        default: false
+      release_tag:
+        description: 'Custom GitHub Release tag (optional; auto-generated as zwrt-YYYYMMDD-<sha> if empty)'
+        type: string
+        required: false
+        default: ''
+      retention_days:
+        description: 'GitHub Actions artifact retention days'
+        type: choice
+        required: true
+        default: '14'
+        options:
+          - '7'
+          - '14'
+          - '30'
+          - '90'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-device-${{ inputs.device }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-device:
+    permissions:
+      contents: write
+    uses: ./.github/workflows/_build-core.yml
+    with:
+      build_scope: single_or_custom
+      devices: ${{ inputs.device }}
+      build_mode: auto
+      plugin_preset: ${{ inputs.plugin_preset }}
+      extra_packages: ${{ inputs.extra_packages }}
+      extra_config: ${{ inputs.extra_config }}
+      enable_ccache: ${{ inputs.enable_ccache }}
+      publish_release: ${{ inputs.publish_release }}
+      release_tag: ${{ inputs.release_tag }}
+      retention_days: ${{ inputs.retention_days }}
+    secrets: inherit

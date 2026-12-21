@@ -1,92 +1,17 @@
-name: Build ZWRT Firmware
+name: ZWRT Firmware Build Core
 
 on:
-  workflow_dispatch:
-    inputs:
-      build_scope:
-        description: 'Build scope / device preset'
-        type: choice
-        required: true
-        default: single_or_custom
-        options:
-          - single_or_custom
-          - verified_flashable
-          - zte_zx279133_all
-          - zte_routers
-          - zte_pon_onus
-          - zx279131_all
-          - zx279128_all
-          - all
-      devices:
-        description: 'Device slug(s) when build_scope=single_or_custom (comma/space separated, e.g. star_sg350h,zte_f7615mv3)'
-        type: string
-        required: false
-        default: 'star_sg350h'
-      build_mode:
-        description: 'auto: group by target/subtarget (multi-profile); per-device: 1 isolated job per device (max 20)'
-        type: choice
-        required: true
-        default: auto
-        options:
-          - auto
-          - per-device
-      plugin_preset:
-        description: 'Optional built-in ZWRT plugin preset'
-        type: choice
-        required: true
-        default: default
-        options:
-          - default
-          - recommended
-          - full
-      extra_packages:
-        description: 'Extra package names (comma/space separated, e.g. luci-app-zte-iptv luci-app-prism dae)'
-        type: string
-        required: false
-        default: ''
-      extra_config:
-        description: 'Extra .config lines (newline or ";" separated, e.g. CONFIG_PACKAGE_kmod-mt7915e=y)'
-        type: string
-        required: false
-        default: ''
-      enable_ccache:
-        description: 'Enable CCache + dl/ cache to speed up rebuilds'
-        type: boolean
-        required: false
-        default: true
-      publish_release:
-        description: 'Publish compiled firmware + sha256sums to GitHub Releases'
-        type: boolean
-        required: false
-        default: false
-      release_tag:
-        description: 'Custom GitHub Release tag (optional; auto-generated as zwrt-YYYYMMDD-<sha> if empty)'
-        type: string
-        required: false
-        default: ''
-      retention_days:
-        description: 'GitHub Actions artifact retention days'
-        type: choice
-        required: true
-        default: '14'
-        options:
-          - '7'
-          - '14'
-          - '30'
-          - '90'
-
   workflow_call:
     inputs:
       build_scope:
         description: 'Build scope / device preset'
         type: string
-        required: false
-        default: single_or_custom
+        required: true
       devices:
         description: 'Device slug(s) when build_scope=single_or_custom'
         type: string
         required: false
-        default: 'star_sg350h'
+        default: ''
       build_mode:
         description: 'Build mode: auto or per-device'
         type: string
@@ -133,18 +58,13 @@ on:
       SR7420_HEADER_BIN_B64:
         required: false
 
-permissions:
-  contents: read
-
-concurrency:
-  group: build-firmware-${{ inputs.build_scope }}-${{ inputs.devices }}-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   plan:
     name: Plan Firmware Matrix
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       job_count: ${{ steps.plan.outputs.job_count }}
@@ -186,6 +106,8 @@ jobs:
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}

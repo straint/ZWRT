@@ -116,15 +116,14 @@ make -j$(nproc)
 
 ## 五、GitHub Actions 云端编译
 
-仓库提供统一的固件构建工作流 [`.github/workflows/build-firmware.yml`](../../.github/workflows/build-firmware.yml)（配合自动发现脚本 [`.github/scripts/zwrt-build-plan.py`](../../.github/scripts/zwrt-build-plan.py)），可在 GitHub **Actions → Build ZWRT Firmware → Run workflow** 中直接编译全部已入库机型：
+仓库提供两个职责分离的云端编译入口（共享底层模板 [`.github/workflows/_build-core.yml`](../../.github/workflows/_build-core.yml) 与自动发现脚本 [`.github/scripts/zwrt-build-plan.py`](../../.github/scripts/zwrt-build-plan.py)），可在 GitHub **Actions** 页面按需手动触发：
 
-- **运行环境**：统一使用 `ubuntu-latest`，构建阶段将主机名设为 `ubuntu`、以 `actions` 用户执行编译，并在 `.config` 中写入 `CONFIG_KERNEL_BUILD_USER="actions"` 与 `CONFIG_KERNEL_BUILD_DOMAIN="ubuntu"`。
-- **选择机型范围（`build_scope`）**：
-  - `single_or_custom`：配合 `devices` 输入一个或多个机型 slug（逗号或空格分隔，如 `star_sg350h,zte_f7615mv3`）；
-  - 预设分组：`verified_flashable`（全部可直刷机型）、`zte_zx279133_all`、`zte_routers`、`zte_pon_onus`、`zx279131_all`、`zx279128_all`、`all`（全平台全部机型）。
-- **构建模式（`build_mode`）**：
-  - `auto`（默认）：同平台单机型自动使用标准 3 行 `.config`；同平台多机型自动合并启用 `CONFIG_TARGET_MULTI_PROFILE=y` + `CONFIG_TARGET_PER_DEVICE_ROOTFS=y`，仅编译一次工具链与内核并保持各机型 RootFS 隔离；
-  - `per-device`：按机型拆分为完全独立的并行 Job（单次上限 20 个）。
+- **单机型构建（[`Build Single Device Firmware`](../../.github/workflows/build-device.yml)）**：
+  - 直接通过 `device` 下拉菜单选择全部 36 款机型（无需手输 slug），默认以官方标准 3 行 `.config` 编译单一机型。
+- **批量 / 发布构建（[`Build Batch / Release Firmware`](../../.github/workflows/build-batch.yml)）**：
+  - 通过 `build_scope` 下拉菜单选择预设分组：`verified_flashable`（全部可直刷机型）、`zte_routers`、`zte_pon_onus`、`zte_zx279133_all`、`zx279131_all`、`zx279128_all` 或 `all`（全平台全部机型）；
+  - `build_mode=auto`（默认）会将同平台多机型自动合并启用 `CONFIG_TARGET_MULTI_PROFILE=y` + `CONFIG_TARGET_PER_DEVICE_ROOTFS=y`，仅编译一次工具链与内核并保持各机型 RootFS 隔离；`per-device` 则按机型拆分独立并行 Job（上限 20 个）。
+- **统一运行环境**：全部 Job 均使用 `ubuntu-latest`，构建阶段将主机名设为 `ubuntu`、以 `actions` 用户执行编译，并在 `.config` 中写入 `CONFIG_KERNEL_BUILD_USER="actions"` 与 `CONFIG_KERNEL_BUILD_DOMAIN="ubuntu"`。
 - **插件预设与自定义配置**：
   - `plugin_preset`：`default`（官方默认）、`recommended`（追加 IPTV / Lumen / FwUpdate / AeroWRT / Audit）、`full`（追加全部常用内置插件，自动跳过跨平台不兼容包）；
   - `extra_packages` / `extra_config`：可追加任意软件包名或自定义 `.config` 配置行（如为 `skyworth_sk-d849n-cu` 追加 `kmod-mt7915e kmod-mt7916-firmware wpad-openssl zte-wlan-caldata`）。

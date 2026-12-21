@@ -1,0 +1,95 @@
+name: Build Batch / Release Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_scope:
+        description: 'Select batch device group to build'
+        type: choice
+        required: true
+        default: verified_flashable
+        options:
+          - verified_flashable
+          - zte_routers
+          - zte_pon_onus
+          - zte_zx279133_all
+          - zx279131_all
+          - zx279128_all
+          - all
+      build_mode:
+        description: 'auto: group by target/subtarget (multi-profile); per-device: 1 isolated job per device (max 20)'
+        type: choice
+        required: true
+        default: auto
+        options:
+          - auto
+          - per-device
+      plugin_preset:
+        description: 'Optional built-in ZWRT plugin preset'
+        type: choice
+        required: true
+        default: default
+        options:
+          - default
+          - recommended
+          - full
+      extra_packages:
+        description: 'Extra package names (comma/space separated, e.g. luci-app-zte-iptv luci-app-prism dae)'
+        type: string
+        required: false
+        default: ''
+      extra_config:
+        description: 'Extra .config lines (newline or ";" separated, e.g. CONFIG_PACKAGE_kmod-mt7915e=y)'
+        type: string
+        required: false
+        default: ''
+      enable_ccache:
+        description: 'Enable CCache + dl/ cache to speed up rebuilds'
+        type: boolean
+        required: false
+        default: true
+      publish_release:
+        description: 'Publish compiled firmware + sha256sums to GitHub Releases'
+        type: boolean
+        required: false
+        default: false
+      release_tag:
+        description: 'Custom GitHub Release tag (optional; auto-generated as zwrt-YYYYMMDD-<sha> if empty)'
+        type: string
+        required: false
+        default: ''
+      retention_days:
+        description: 'GitHub Actions artifact retention days'
+        type: choice
+        required: true
+        default: '14'
+        options:
+          - '7'
+          - '14'
+          - '30'
+          - '90'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-batch-${{ inputs.build_scope }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-batch:
+    permissions:
+      contents: write
+    uses: ./.github/workflows/_build-core.yml
+    with:
+      build_scope: ${{ inputs.build_scope }}
+      devices: ''
+      build_mode: ${{ inputs.build_mode }}
+      plugin_preset: ${{ inputs.plugin_preset }}
+      extra_packages: ${{ inputs.extra_packages }}
+      extra_config: ${{ inputs.extra_config }}
+      enable_ccache: ${{ inputs.enable_ccache }}
+      publish_release: ${{ inputs.publish_release }}
+      release_tag: ${{ inputs.release_tag }}
+      retention_days: ${{ inputs.retention_days }}
+    secrets: inherit
