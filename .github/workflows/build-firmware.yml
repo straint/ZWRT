@@ -160,10 +160,10 @@ jobs:
     steps:
       - name: Configure runner hostname (ubuntu) and build user (actions)
         run: |
-          sudo hostnamectl set-hostname ubuntu
           if ! grep -qE '^127\.0\.1\.1[[:space:]]+ubuntu(\s|$)' /etc/hosts; then
             echo '127.0.1.1 ubuntu' | sudo tee -a /etc/hosts >/dev/null
           fi
+          sudo hostnamectl set-hostname ubuntu
           if ! id -u actions >/dev/null 2>&1; then
             sudo useradd -m -s /bin/bash actions
           fi
@@ -229,9 +229,23 @@ jobs:
 
       - name: Hand over workspace ownership to actions
         run: |
+          # GitHub-hosted runners keep /home/runner at 0750 (runner:docker);
+          # grant traverse (+x) only on ancestor directories so `actions` can reach the workspace.
+          DIR="$GITHUB_WORKSPACE"
+          while [ "$DIR" != "/" ]; do
+            DIR=$(dirname "$DIR")
+            if [ -d "$DIR" ] && [ "$DIR" != "/" ]; then
+              sudo chmod a+x "$DIR"
+            fi
+          done
           mkdir -p dl .ccache
           sudo chown -R actions:actions "$GITHUB_WORKSPACE"
-          sudo -u actions -H git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          sudo -u actions -H bash -euo pipefail -c '
+            cd /tmp
+            git config --global --add safe.directory "$1"
+            test -r "$1/Makefile"
+            echo "[OK] actions@ubuntu can access workspace at $1 (HEAD=$(git -C "$1" rev-parse --short=8 HEAD))"
+          ' _ "$GITHUB_WORKSPACE"
 
       - name: Update and install feeds (as actions@ubuntu)
         run: |
