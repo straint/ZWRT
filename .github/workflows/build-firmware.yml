@@ -174,20 +174,25 @@ jobs:
           echo "Hostname: $(hostname)"
           echo "Build user: $(sudo -u actions -H whoami) ($(id actions))"
 
-      - name: Reclaim runner disk space
+      - name: Reclaim runner disk space (if < 60 GiB free)
         run: |
-          echo "=== Disk space before cleanup ==="
           df -h /
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/lib/android \
-            /opt/ghc \
-            /opt/hostedtoolcache/CodeQL \
-            /usr/local/share/boost \
-            /usr/local/share/powershell
-          sudo apt-get clean
-          echo "=== Disk space after cleanup ==="
-          df -h /
+          AVAIL_GB=$(df -BG --output=avail / | tail -1 | tr -d 'G ')
+          if [ "${AVAIL_GB}" -lt 60 ]; then
+            echo "Only ${AVAIL_GB} GiB free; removing unused runner toolchains..."
+            sudo rm -rf \
+              /usr/share/dotnet \
+              /usr/local/lib/android \
+              /opt/ghc \
+              /opt/hostedtoolcache/CodeQL \
+              /usr/local/share/boost \
+              /usr/local/share/powershell
+            sudo apt-get clean
+            echo "=== Disk space after cleanup ==="
+            df -h /
+          else
+            echo "[OK] ${AVAIL_GB} GiB free; skipping disk cleanup."
+          fi
 
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -209,9 +214,10 @@ jobs:
             re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs unzip \
             upx-ucl wget xmlto xxd zlib1g-dev zstd
 
-      - name: Cache dl/ source tarballs
+      - name: Restore dl/ source tarballs cache
+        id: restore-dl
         if: ${{ inputs.enable_ccache }}
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: dl
           key: zwrt-dl-${{ matrix.target }}-${{ matrix.subtarget }}-${{ hashFiles('feeds.conf.default', 'target/linux/generic/kernel-7.3') }}
@@ -219,9 +225,10 @@ jobs:
             zwrt-dl-${{ matrix.target }}-${{ matrix.subtarget }}-
             zwrt-dl-
 
-      - name: Cache CCache
+      - name: Restore CCache
+        id: restore-ccache
         if: ${{ inputs.enable_ccache }}
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
         with:
           path: .ccache
           key: zwrt-ccache-${{ matrix.target }}-${{ matrix.subtarget }}-${{ github.sha }}
@@ -329,12 +336,21 @@ jobs:
         env:
           SR7420_UBOOT_BIN: ${{ steps.sr7420.outputs.uboot_bin || '' }}
           SR7420_HEADER_BIN: ${{ steps.sr7420.outputs.header_bin || '' }}
+          INPUT_ENABLE_CCACHE: ${{ inputs.enable_ccache }}
+          CCACHE_MAXSIZE: 6G
         run: |
           sudo -u actions -H env \
             SR7420_UBOOT_BIN="$SR7420_UBOOT_BIN" \
             SR7420_HEADER_BIN="$SR7420_HEADER_BIN" \
+            INPUT_ENABLE_CCACHE="$INPUT_ENABLE_CCACHE" \
+            CCACHE_MAXSIZE="$CCACHE_MAXSIZE" \
             bash -euo pipefail -c '
               cd "$1"
+              if [ "$INPUT_ENABLE_CCACHE" = "true" ]; then
+                export CCACHE_DIR="$1/.ccache"
+                ccache -M "$CCACHE_MAXSIZE" >/dev/null || true
+                ccache -z >/dev/null || true
+              fi
               echo "Compiling as $(whoami)@$(hostname) with $(nproc) threads"
               MAKE_EXTRA=()
               if [ -n "${SR7420_UBOOT_BIN:-}" ] && [ -n "${SR7420_HEADER_BIN:-}" ]; then
@@ -345,6 +361,16 @@ jobs:
                 make -j1 V=s "${MAKE_EXTRA[@]}"
               fi
             ' _ "$GITHUB_WORKSPACE"
+
+      - name: Show CCache statistics
+        if: ${{ always() && inputs.enable_ccache }}
+        run: |
+          if [ -d "$GITHUB_WORKSPACE/.ccache" ]; then
+            echo "=== CCache statistics ==="
+            sudo -u actions -H env CCACHE_DIR="$GITHUB_WORKSPACE/.ccache" ccache -s || true
+            echo "=== Cache directory sizes ==="
+            du -sh "$GITHUB_WORKSPACE/dl" "$GITHUB_WORKSPACE/.ccache" 2>/dev/null || true
+          fi
 
       - name: Collect firmware images and checksums (as actions@ubuntu)
         env:
@@ -372,10 +398,37 @@ jobs:
             ' _ "$GITHUB_WORKSPACE"
 
       - name: Clean temporary blobs and restore workspace ownership
+        id: cleanup
         if: always()
         run: |
           sudo rm -rf /tmp/sr7420-blobs
           sudo chown -R "$(id -un):$(id -gn)" "$GITHUB_WORKSPACE"
+          if [ -d "$GITHUB_WORKSPACE/dl" ] && [ -n "$(ls -A "$GITHUB_WORKSPACE/dl" 2>/dev/null)" ]; then
+            echo "has_dl=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_dl=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -d "$GITHUB_WORKSPACE/.ccache" ] && [ -n "$(ls -A "$GITHUB_WORKSPACE/.ccache" 2>/dev/null)" ]; then
+            echo "has_ccache=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_ccache=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save dl/ source tarballs cache (even on failure)
+        if: ${{ always() && inputs.enable_ccache && steps.restore-dl.outputs.cache-hit != 'true' && steps.cleanup.outputs.has_dl == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: dl
+          key: ${{ steps.restore-dl.outputs.cache-primary-key }}
+
+      - name: Save CCache (even on failure)
+        if: ${{ always() && inputs.enable_ccache && steps.restore-ccache.outputs.cache-hit != 'true' && steps.cleanup.outputs.has_ccache == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: .ccache
+          key: ${{ steps.restore-ccache.outputs.cache-primary-key }}
 
       - name: Publish job summary
         if: success()
