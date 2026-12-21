@@ -438,6 +438,12 @@ def cmd_gen_config(args: argparse.Namespace) -> int:
         if args.target in ("zte", "zx279131"):
             lines.append("CONFIG_TARGET_ROOTFS_INITRAMFS=y")
             lines.append("CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y")
+            # Under MULTI_PROFILE + PER_DEVICE_ROOTFS, DEVICE_PACKAGES are built as =m,
+            # so apk can pull conflicting virtual-provider defaults (firewall / ip-tiny)
+            # into root.orig-* before installing per-device firewall4 / ip-full.
+            lines.append("CONFIG_PACKAGE_firewall4=y")
+            if args.target == "zte":
+                lines.append("CONFIG_PACKAGE_ip-full=y")
 
     # Kernel build identity (visible in uname -a / /proc/version)
     lines.append(f'CONFIG_KERNEL_BUILD_USER="{args.build_user}"')
