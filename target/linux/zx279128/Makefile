@@ -29,7 +29,7 @@ endif
 # stock U-Boot's hardcoded root=/dev/mtdblock8 jffs2 cmdline cleanly switches
 # to SquashFS ("openwrt") + UBIFS ("rootfs_data"). Scoped strictly to this
 # target without touching include/kernel-defaults.mk.
-ZX279128_BOOT_INITRAMFS_DIR := $(KDIR)/zx279128-boot-initramfs
+ZX279128_BOOT_INITRAMFS_DIR = $(KERNEL_BUILD_DIR)/zx279128-boot-initramfs
 
 define Kernel/SetNoInitramfs
 	rm -rf $(ZX279128_BOOT_INITRAMFS_DIR)
