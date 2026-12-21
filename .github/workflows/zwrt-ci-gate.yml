@@ -35,7 +35,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -296,7 +296,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install host prerequisites
         run: |
@@ -324,7 +324,7 @@ jobs:
           PY
 
       - name: Cache Linux kernel tarball
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: dl/linux-${{ steps.kinfo.outputs.kver }}.tar.xz
           key: linux-tarball-${{ steps.kinfo.outputs.kver }}-${{ steps.kinfo.outputs.khash }}

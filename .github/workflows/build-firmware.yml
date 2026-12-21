@@ -124,7 +124,7 @@ jobs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve metadata & release tag
         id: meta
@@ -190,7 +190,7 @@ jobs:
           df -h /
 
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -211,7 +211,7 @@ jobs:
 
       - name: Cache dl/ source tarballs
         if: ${{ inputs.enable_ccache }}
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: dl
           key: zwrt-dl-${{ matrix.target }}-${{ matrix.subtarget }}-${{ hashFiles('feeds.conf.default', 'target/linux/generic/kernel-7.3') }}
@@ -221,7 +221,7 @@ jobs:
 
       - name: Cache CCache
         if: ${{ inputs.enable_ccache }}
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .ccache
           key: zwrt-ccache-${{ matrix.target }}-${{ matrix.subtarget }}-${{ github.sha }}
@@ -386,7 +386,7 @@ jobs:
 
       - name: Upload firmware artifact
         if: success()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zwrt-firmware-${{ matrix.job_id }}-${{ needs.plan.outputs.short_sha }}
           path: dist/${{ matrix.job_id }}/
@@ -403,10 +403,10 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download all firmware artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: downloaded-artifacts
           pattern: zwrt-firmware-*
