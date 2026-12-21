@@ -10,13 +10,13 @@ on:
         default: 'star_sg350h (STAR SG350H)'
         options:
           # Batch groups
-          - '[GROUP] verified_flashable (26 flashable devices)'
+          - '[GROUP] verified_flashable (27 flashable devices)'
           - '[GROUP] zte_routers (3 routers)'
-          - '[GROUP] zte_pon_onus (28 PON ONUs & FTTR)'
-          - '[GROUP] zte_zx279133_all (31 devices)'
+          - '[GROUP] zte_pon_onus (29 PON ONUs & FTTR)'
+          - '[GROUP] zte_zx279133_all (32 devices)'
           - '[GROUP] zx279131_all (4 devices - initramfs only)'
           - '[GROUP] zx279128_all (1 device: zte_zxhn-z500)'
-          - '[GROUP] all (all 36 devices)'
+          - '[GROUP] all (all 37 devices)'
           # Routers (zte/zx279133)
           - 'zte_zxslc-sr1010 (ZTE ZXSLC SR1010)'
           - 'zte_zxslc-sr1010-max (ZTE ZXSLC SR1010 Max)'
@@ -37,6 +37,7 @@ on:
           - 'zte_f7615mv3 (ZTE ZXHN F7615MV3)'
           - 'zte_f7615mv30 (ZTE ZXHN F7615MV30)'
           - 'zte_f7615uv3b (ZTE ZXHN F7615UV3b)'
+          - 'zte_g100s-v2 (ZTE ZXEN G100S V2.0)'
           - 'zte_g7606v6 (ZTE ZXHN G7606V6)'
           - 'zte_g7615 (ZTE ZXHN G7615 - ZX279132 Syzygy)'
           - 'zte_g7615a (ZTE ZXHN G7615A - ZX279132 Syzygy)'

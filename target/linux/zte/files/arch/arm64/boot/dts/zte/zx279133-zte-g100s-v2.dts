@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * Device Tree for ZTE ZXEN G100S HW V2.0 (G100S-XG, vid=101, 256 MiB SPI-NAND)
+ *
+ * Persistent nand-ubi DTS for fxfall/ZWRT.
+ * Verified on live hardware (stock BootVer V2.0.0P1N3, SoftwareVer V2.0.0P6T1,
+ * persistent flash cold boot on ZWRT Linux 7.3.9, zwrt-ppu-selftest 9/9 PASS,
+ * 0 fail, 0 skip):
+ *
+ *  - SoC:      ZX279133 (dual Cortex-A53, vid=101 / 0x65, capped <= 1.2 GHz),
+ *              512 MiB DDR3, cmdline patch=9ff70000 -> secmon_reserved @ 0x9ff70000.
+ *  - Flash:    GigaDevice 256 MiB SPI-NAND (128 KiB PEB, 2048 B page, 128 B OOB,
+ *              8-bit on-die ECC, native mainline spi-nand verified, 0 bad PEBs).
+ *              Layout: 23 MiB OEM RO (u-boot 2.5M RO + u-boot-env 512K RO +
+ *              others + parameter tags + wlan + usercfg + dbus) + 16 MiB raw FIT
+ *              kernel @ 0x01700000 + 216 MiB shared dynamic UBI @ 0x02700000 +
+ *              1 MiB bbt_reserved @ 0x0ff00000 RO.
+ *  - Ethernet: ZX279201 companion on SSP0 (spi-cpha) + RTL8226B/RTL8221B-VB-CG
+ *              2.5G @ MDIO0 PHY1 (gpio1.0 reset) -> lan1 (UNI57, 2500M Full UP),
+ *              plus 3x 1G internal GE (lan2..lan4) + FTTR fttr0 (UNI56) / mini-olt.
+ *  - Upstream: GN28L96 on hardware I2C0 (0x51 verified), txp-gpios = gpio2.2.
+ *  - FTTR:     ZX279201 GPON mini-OLT + UX3326 BoB on i2c-fttr-bob (0x60 verified).
+ *  - Wi-Fi 6:  MediaTek MT7916 DBDC (dual PCIe 14c3:790a + 14c3:7906, 32 MiB
+ *              woe-ddr @ 0x93000000, 16B WOE 0-CPU offload armed, JFFS2 "wlan"
+ *              0x7916 caldata extracted cleanly).
+ *  - USB:      usb2 + usb3 xHCI enabled.
+ */
+/dts-v1/;
+
+#include <dt-bindings/input/input.h>
+#include "zx279133-xgpon-onu.dtsi"
+#include "zx279133-zte-g100-thermal.dtsi"
+
+/ {
+	model = "ZXEN G100S V2.0";
+	compatible = "zte,g100s-v2", "zte,zxen-g100s-v2", "zte,zx279133";
+
+	aliases {
+		/* GN28L96 sits on hardware I2C0; zte-pon-tools follows this alias. */
+		i2c0 = &i2c0;
+	};
+
+	cpus {
+		/*
+		 * Fixed hardware CPU Vcore rail; p0-8/p0-9 carry FTTR BoB I2C,
+		 * not PWM1. Keep cpufreq capped <= 1200 MHz.
+		 */
+		cpu@0 {
+			/delete-property/ cpu-supply;
+		};
+
+		cpu@1 {
+			/delete-property/ cpu-supply;
+		};
+	};
+
+	reserved-memory {
+		/* 32 MiB Wi-Fi WOE DDR pool for MT7916 (16B descriptors). */
+		woe_ddr_reserved: buffer@93000000 {
+			reg = <0x0 0x93000000 0x0 0x02000000>;
+			no-map;
+		};
+
+		/* cmdline patch=9ff70000: EL3 Secure Monitor / PSCI region. */
+		secmon_reserved: buffer@9ff70000 {
+			reg = <0x0 0x9ff70000 0x0 0x00090000>;
+			no-map;
+		};
+	};
+
+	/*
+	 * Downstream FTTR mini-OLT UX3326 BoB I2C bus on p0-8 (gpio0.9 SCL) /
+	 * p0-9 (gpio0.10 SDA), the pads of stock hardware I2C1. Node name
+	 * intentionally omits "pon" so zte_find_pon_i2c_bus() never picks it.
+	 */
+	fttr_i2c: i2c-fttr-bob {
+		compatible = "i2c-gpio";
+		sda-gpios = <&gpio0 10 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&gpio0 9 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&fttr_i2c_pins>;
+	};
+
+	soc {
+		bdinfo@0 {
+			compatible = "zxic,zx279133-board", "zxic,zx-board";
+			board_info_id = <0x65>; /* vid = 101 */
+			board_info_name = "G100S", "V2.0";
+			outerphy_desc_name = "", "phy_RTL8226", "";
+		};
+	};
+};
+
+/* Cap CPU frequency <= 1200 MHz (no PWM1 Vcore boost on G100S boards). */
+&cpu_opp_table {
+	opp-1300000000 {
+		status = "disabled";
+	};
+
+	opp-1400000000 {
+		status = "disabled";
+	};
+};
+
+&cpu_regulator {
+	status = "disabled";
+};
+
+&pwm {
+	status = "disabled";
+};
+
+/*
+ * Live OEM pinctrl pad drive/bias values dumped on vid=101:
+ *  - 0x58 = 0x228628a2 (p0-8/p0-9 FTTR I2C pads)
+ *  - 0x6c = 0x228a28a0 (PON TX burst-enable p2-2)
+ */
+&pinctrl {
+	zte,pad-cfg = <0x58 0x228628a2>,
+		      <0x6c 0x228a28a0>;
+
+	fttr_i2c_pins: fttr-i2c-pins {
+		pins = "p0-8", "p0-9";
+		function = "gpio";
+	};
+};
+
+/* GN28L96 uses hardware I2C0 (p0-6/p0-7); disable bit-bang &pon_i2c. */
+&pon_i2c {
+	status = "disabled";
+};
+
+&i2c0 {
+	status = "okay";
+};
+
+/*
+ * Release p1-1 (gpio1.0, GPIO16) from ssp0_pins for RTL8226B MDIO0 PHY reset.
+ * SSP0 reaches ZX279201 on CS0 over the remaining four lines.
+ */
+&ssp0_pins {
+	pins = "p1-0", "p1-2", "p1-3", "p1-4";
+};
+
+&ssp0 {
+	status = "okay";
+
+	zx279201: ethernet-switch@0 {
+		compatible = "zte,zx279201";
+		reg = <0>;
+		spi-max-frequency = <500000>;
+		spi-cpha;
+		zte,split-write;
+		zte,frame-gap-us = <12>;
+		zte,miniolt-enable;
+		phy-handle = <&rtl8221b>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		zte,fttr-i2c = <&fttr_i2c>;
+		ux3326-reset-gpios = <&zx279201 6 GPIO_ACTIVE_LOW>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* XMAC0: 10GBASE-R link to SoC XMAC0 (eth0 conduit). */
+			port@0 {
+				reg = <0>;
+				phy-mode = "10gbase-r";
+
+				fixed-link {
+					speed = <10000>;
+					full-duplex;
+				};
+			};
+
+			/* XMAC2: downstream FTTR mini-OLT internal PON channel. */
+			port@2 {
+				reg = <2>;
+				phy-mode = "10gbase-r";
+				status = "disabled";
+			};
+
+			/* XMAC3: RTL8226B 2.5G RJ45 user port (UNI57). */
+			zx201_lan: port@3 {
+				reg = <3>;
+				label = "lan1";
+				phy-mode = "2500base-x";
+				phy-handle = <&rtl8221b>;
+			};
+		};
+	};
+};
+
+&mdio0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&mdio0_pins>;
+	status = "okay";
+
+	/* RTL8226B reset: gpio1.0 (p1-1, GPIO16), active-low. */
+	reset-gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
+	reset-delay-us = <50000>;
+	reset-post-delay-us = <300000>;
+
+	/* RTL8226B C45 PHY @ MDIO0 PHY1 (verified in OEM rlt8226b.ko hDevice). */
+	rtl8221b: ethernet-phy@1 {
+		compatible = "ethernet-phy-ieee802.3-c45";
+		reg = <0x1>;
+		timing-role = "preferred-slave";
+	};
+};
+
+&mdio1 {
+	status = "disabled";
+};
+
+/*
+ * 2.5G lan1 (RTL8226B @ MDIO0 PHY1) + FTTR mini-OLT (fttr0 UNI56 + mini-olt)
+ * share SoC XMAC0 10GBASE-R trunk. Do NOT set zte,woe-ext-desc-32b (MT7916
+ * uses 16B WOE descriptors).
+ */
+&nppt {
+	label = "eth0";
+	zte,companion-port;
+	zte,companion-lan = <&zx201_lan>;
+	zte,companion-miniolt;
+	zte,companion-fttr;
+	phy-mode = "10gbase-r";
+
+	fixed-link {
+		speed = <10000>;
+		full-duplex;
+	};
+};
+
+&direct_ge_ports {
+	port@1 {
+		label = "lan2";
+	};
+
+	port@2 {
+		label = "lan3";
+	};
+
+	port@3 {
+		label = "lan4";
+	};
+};
+
+&pon_port {
+	/* Verified from OEM DTB i2c@14f03000 tx-pwrdown-gpio = <&gpio2 2 0>. */
+	txp-gpios = <&gpio2 2 GPIO_ACTIVE_LOW>;
+	/delete-property/ opsd-gpios;
+};
+
+/*
+ * Persistent nand-ubi partition map for 256 MiB GigaDevice SPI-NAND
+ * (128 KiB PEB, 2048 B page, 128 B OOB, 8-bit on-die ECC).
+ *
+ * Byte-aligned with upstream fxfall/ZWRT 256M nand-ubi boards (F7615UV3B /
+ * F7615MV3):
+ *  - First 23 MiB OEM area preserved strictly read-only (u-boot 2.5M RO +
+ *    u-boot-env 512K RO + others/parameter tags/wlan/usercfg/dbus RO).
+ *  - kernel: 16 MiB @ 0x01700000 (bare FIT config-1).
+ *  - ubi:   216 MiB @ 0x02700000 (shared dynamic ubi0:rootfs + ubi0:rootfs_data).
+ *  - bbt_reserved: tail 1 MiB @ 0x0ff00000 RO.
+ */
+&spifc {
+	pinctrl-names = "active";
+	pinctrl-0 = <&spifc_pins>;
+	spi-max-frequency = <50000000>;
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+		partitions-only;
+		spi-max-frequency = <50000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "u-boot";
+				reg = <0x00000000 0x00280000>;
+				read-only;
+			};
+
+			partition@280000 {
+				label = "u-boot-env";
+				reg = <0x00280000 0x00080000>;
+				read-only;
+			};
+
+			partition@300000 {
+				label = "others";
+				reg = <0x00300000 0x00200000>;
+				read-only;
+			};
+
+			partition@500000 {
+				label = "parameter tags";
+				reg = <0x00500000 0x00200000>;
+				read-only;
+			};
+
+			partition@700000 {
+				label = "wlan";
+				reg = <0x00700000 0x00200000>;
+				read-only;
+			};
+
+			partition@900000 {
+				label = "usercfg";
+				reg = <0x00900000 0x00800000>;
+				read-only;
+			};
+
+			partition@1100000 {
+				label = "dbus";
+				reg = <0x01100000 0x00600000>;
+				read-only;
+			};
+
+			/* Bare FIT (config-1). U-Boot reads 0x1000000 @ 0x1700000. */
+			partition@1700000 {
+				label = "kernel";
+				reg = <0x01700000 0x01000000>;
+			};
+
+			/* Shared dynamic UBI: ubi0:rootfs (SquashFS) + ubi0:rootfs_data. */
+			partition@2700000 {
+				compatible = "linux,ubi";
+				label = "ubi";
+				reg = <0x02700000 0x0d800000>;
+			};
+
+			partition@ff00000 {
+				label = "bbt_reserved";
+				reg = <0x0ff00000 0x00100000>;
+				read-only;
+			};
+		};
+	};
+};
+
+&msi0 {
+	status = "okay";
+};
+
+&pcie0 {
+	status = "okay";
+};
+
+&msi1 {
+	status = "okay";
+};
+
+&pcie1 {
+	status = "okay";
+};
+
+&usb2 {
+	status = "okay";
+};
+
+&usb3 {
+	status = "okay";
+};
+
+&woe {
+	memory-region = <&woe_ddr_reserved>;
+	status = "okay";
+};
