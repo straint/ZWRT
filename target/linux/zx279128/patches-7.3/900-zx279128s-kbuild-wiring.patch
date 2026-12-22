@@ -86,7 +86,7 @@ diff --git a/drivers/net/ethernet/zte/Kconfig b/drivers/net/ethernet/zte/Kconfig
 index b95c2fc7d..60493c85c 100644
 --- a/drivers/net/ethernet/zte/Kconfig
 +++ b/drivers/net/ethernet/zte/Kconfig
-@@ -17,4 +17,15 @@ if NET_VENDOR_ZTE
+@@ -17,4 +17,16 @@ if NET_VENDOR_ZTE
  
  source "drivers/net/ethernet/zte/dinghai/Kconfig"
  
@@ -96,6 +96,7 @@ index b95c2fc7d..60493c85c 100644
 +	depends on ARCH_ZTE || COMPILE_TEST
 +	select PHYLINK
 +	select NET_SWITCHDEV
++	select PAGE_POOL
 +	help
 +	  Ethernet driver for the ZX279128S PPE engine and its integrated three
 +	  port GE switch.  It is phylink based and does not use DSA: the three
