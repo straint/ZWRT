@@ -6,7 +6,7 @@
 
 | 目录 | 文档入口 | 主要内容 |
 | :--- | :--- | :--- |
-| **`flashing/`** | [刷机安全须知与 30 款机型刷机总表](flashing/README.md) ([English](flashing/README.en.md))<br>各单机型 `ttl-flash-*.md` 与 [`sr7420.md`](flashing/sr7420.md) | 3.3V TTL 串口接线注意事项、5 种分区引导方式对比，以及各机型的具体刷入与救砖步骤 |
+| **`flashing/`** | [刷机安全须知与 32 款机型刷机总表](flashing/README.md) ([English](flashing/README.en.md))<br>各单机型 `ttl-flash-*.md` 与 [`sr7420.md`](flashing/sr7420.md) | 3.3V TTL 串口接线注意事项、5 种分区引导方式对比，以及各机型的具体刷入与救砖步骤 |
 | **`build-and-packages/`** | [编译指南](build-and-packages/build-guide.md) ([English](build-and-packages/build-guide.en.md))<br>[内置软件包与插件说明](build-and-packages/packages-matrix.md) ([English](build-and-packages/packages-matrix.en.md)) | Linux 编译环境准备、3 行最小配置编译方法、`SR7420` 外部打包参数、默认驱动与可选 LuCI 插件列表 |
 | **`diagnostics/`** | [硬件自检、常见排障与提单指南](diagnostics/selftest-and-troubleshooting.md) ([English](diagnostics/selftest-and-troubleshooting.en.md)) | `zwrt-ppu-selftest` 9 项自检输出说明、光口/桥接/无线/流控命令行检查方法，以及提交 Issue 前的隐私脱敏须知 |
 | **`architecture/`** | [硬件加速架构与 `ZFP V4.0` 微码表](architecture/zfp-v4-acceleration.md) ([English](architecture/zfp-v4-acceleration.en.md)) | `nf_flow_table → fnoffload → npu` 三层转发原理、PPU 微码四分区地址表、PON/FTTR/Wi-Fi/SQM/TUN/硬件加密技术细节 |

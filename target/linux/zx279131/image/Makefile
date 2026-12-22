@@ -19,6 +19,18 @@ define Build/fit-64bit
 	$(call Build/fit-image,$(1))
 endef
 
+# Pack a FIT image into the 480-byte ZTE ONU vendor header used by the
+# stock T60G bootloader.  No separate rootfs is attached: the rootfs stays
+# inside the initramfs FIT.
+define Build/zte-onu-kernel-slot
+	$(STAGING_DIR_HOST)/bin/python3 \
+		$(TOPDIR)/target/linux/zte/mkfw/zte-onu-mkfw.py \
+		"$@" "$@.new" \
+		$(if $(1),--slot-size $(1)) \
+		-v "$(VERSION_DIST) $(VERSION_NUMBER)" -p "$(DEVICE_VENDOR) $(DEVICE_MODEL)" && \
+	mv "$@.new" "$@"
+endef
+
 define Device/Default
   PROFILES := Default
   FILESYSTEMS := squashfs

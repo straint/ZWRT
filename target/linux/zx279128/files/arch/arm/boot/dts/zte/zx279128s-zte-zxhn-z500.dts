@@ -123,7 +123,7 @@
 				read-only;
 			};
 
-			partition@200000 {
+			wifi_eeprom: partition@200000 {
 				label = "wifi";
 				reg = <0x0200000 0x0100000>;
 				read-only;
@@ -196,10 +196,49 @@
 
 &pcie0 {
 	status = "okay";
+
+	pcie@0,0 {
+		device_type = "pci";
+		reg = <0 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * MT7613BE (5 GHz) EEPROM: second 128 KiB block of the
+		 * read-only "wifi" mtd partition (magic 0x7663, MAC
+		 * 00:0c:43:26:60:00). Kept in flash so every unit uses its
+		 * own factory calibration and MAC address.
+		 */
+		wifi@0,0 {
+			compatible = "mediatek,mt76";
+			reg = <0 0 0 0 0>;
+			mediatek,mtd-eeprom = <&wifi_eeprom 0x20000>;
+		};
+	};
 };
 
 &pcie1 {
 	status = "okay";
+
+	pcie@0,0 {
+		device_type = "pci";
+		reg = <0 0 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * MT7603E (2.4 GHz) EEPROM: first 128 KiB block of the
+		 * read-only "wifi" mtd partition (magic 0x7603, MAC
+		 * 00:0c:43:26:60:40).
+		 */
+		wifi@0,0 {
+			compatible = "mediatek,mt76";
+			reg = <0 0 0 0 0>;
+			mediatek,mtd-eeprom = <&wifi_eeprom 0>;
+		};
+	};
 };
 
 &uart0 {

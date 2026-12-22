@@ -20,6 +20,23 @@ define Build/uImage-ramboot-zx128
 	mv $@.new $@
 endef
 
+# Base userspace packages shared by ZXHN Z500 images.  LuCI is kept lean
+# (luci-light + Design theme + zh-cn packs) so the squashfs rootfs fits mtd9.
+ZTE_Z500_COMMON_PACKAGES := \
+	kmod-mt7603 \
+	kmod-mt7615e \
+	kmod-mt7615-firmware \
+	kmod-mt7663-firmware-ap \
+	wpad-basic-mbedtls \
+	nand-utils \
+	ubi-utils \
+	luci-light \
+	luci-app-package-manager \
+	luci-theme-design \
+	luci-i18n-base-zh-cn \
+	luci-i18n-firewall-zh-cn \
+	luci-i18n-package-manager-zh-cn
+
 define Device/zte_zxhn-z500
   DEVICE_VENDOR := ZTE
   DEVICE_MODEL := ZXHN Z500
@@ -32,13 +49,7 @@ define Device/zte_zxhn-z500
   KERNEL_INITRAMFS = kernel-bin | append-dtb | uImage-ramboot-zx128
   KERNEL_INITRAMFS_SUFFIX := .uImage
   IMAGE_SIZE := 8192k
-  DEVICE_PACKAGES := \
-	kmod-mt7603 \
-	kmod-mt7615e \
-	kmod-mt7615-firmware \
-	wpad-basic-mbedtls \
-	nand-utils \
-	ubi-utils
+  DEVICE_PACKAGES := $(ZTE_Z500_COMMON_PACKAGES)
   IMAGES := sysupgrade.bin
   IMAGE/sysupgrade.bin := zx279128-sysupgrade | append-metadata
 endef

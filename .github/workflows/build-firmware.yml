@@ -10,21 +10,23 @@ on:
         default: 'star_sg350h (STAR SG350H)'
         options:
           # Batch groups
-          - '[GROUP] verified_flashable (27 flashable devices)'
+          - '[GROUP] verified_flashable (30 flashable devices)'
           - '[GROUP] zte_routers (3 routers)'
-          - '[GROUP] zte_pon_onus (29 PON ONUs & FTTR)'
-          - '[GROUP] zte_zx279133_all (32 devices)'
-          - '[GROUP] zx279131_all (4 devices - initramfs only)'
+          - '[GROUP] zte_pon_onus (30 PON ONUs & FTTR)'
+          - '[GROUP] zte_zx279133_all (33 devices)'
+          - '[GROUP] zx279131_all (4 devices)'
           - '[GROUP] zx279128_all (1 device: zte_zxhn-z500)'
-          - '[GROUP] all (all 37 devices)'
+          - '[GROUP] all (all 38 devices)'
           # Routers (zte/zx279133)
           - 'zte_zxslc-sr1010 (ZTE ZXSLC SR1010)'
           - 'zte_zxslc-sr1010-max (ZTE ZXSLC SR1010 Max)'
           - 'zte_zxslc-sr7420 (ZTE ZXSLC SR7420 / BE7200 MAX)'
           # Verified / Flashable PON ONUs & FTTR (zte/zx279133 & zx279132)
           - 'star_sg350h (STAR SG350H)'
+          - 'cmdc_dcmg150 (CMDC DCMG150)'
           - 'cmdc_hx5-9salite (CMDC HX5-9saLite)'
           - 'cmdc_hx5-fm1pro (CMDC HX5-FM1Pro - ZX279132 Syzygy)'
+          - 'skyworth_sk-d840l (Skyworth SK-D840L)'
           - 'skyworth_sk-d840n (Skyworth SK-D840N)'
           - 'skyworth_sk-d841n (Skyworth SK-D841N)'
           - 'skyworth_sk-d847n (Skyworth SK-D847N)'
@@ -47,13 +49,12 @@ on:
           - 'zte_hx5_fm1pro (ZTE ZXHN HX5-FM1Pro - ZX279132)'
           # Initramfs-only PON ONUs (zte/zx279133)
           - 'cmcc_fxm6000 (CMCC FXM6000 - initramfs only)'
-          - 'cmdc_dcmg150 (CMDC DCMG150 - initramfs only)'
           - 'star_sg651h (STAR SG651H - initramfs only)'
           - 'star_sg659hz (STAR SG659HZ - initramfs only)'
           - 'zte_g100s-17n3 (ZTE ZXEN G100S/G100P-17N3 512M - initramfs only)'
           - 'zte_g7611v2 (ZTE ZXHN G7611V2 - initramfs only)'
-          # ZX279131 platform (initramfs only)
-          - 'ruijie_t60g (Ruijie T60G - zx279131 initramfs only)'
+          # ZX279131 platform
+          - 'ruijie_t60g (Ruijie T60G - zx279131)'
           - 'zte_f4610u (ZTE ZXHN F4610U - zx279131 initramfs only)'
           - 'zte_f7610m0 (ZTE ZXHN F7610M0 - zx279131 initramfs only)'
           - 'zte_f7610u (ZTE ZXHN F7610U - zx279131 initramfs only)'

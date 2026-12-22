@@ -18,7 +18,7 @@
 | 以太网 / 基础路由 / NAT / 硬件流卸载 | 已实测；1× WAN + 2× LAN 均为 SoC 集成 GE PHY |
 | NAND 持久化（`kernel2 + openwrt + vendor_header`） | 已真机验证：`kernel2` 内嵌启动 initramfs，挂载 `mtd9 openwrt` squashfs 与 `mtd10 rootfs_data` UBI overlay 后 `switch_root`，可冷启动进入持久化 ZWRT |
 | SSH / LuCI 基础管理 | 已实测（需使用包含 LuCI 或 overlay payload 的 rootfs） |
-| MT7613BE 5 GHz / MT7603E 2.4 GHz Wi-Fi | 驱动已编入，**尚未验证** |
+| MT7613BE 5 GHz / MT7603E 2.4 GHz Wi-Fi | 驱动、固件及 `wifi` 分区校准节点已配置，待上板复核 |
 | 单文件 `squashfs-sysupgrade.bin` | **已真机实测**：自动打包 `kernel2` + squashfs + `vendor_header`，`platform.sh` 拆分写入 `mtd9/mtd8/mtd13`；已走通“RAM initramfs 首次 sysupgrade → 重启进入持久化 ZWRT → 持久化系统内再次 sysupgrade”，overlay 配置保留 |
 
 ## 二、硬件与分区
@@ -55,10 +55,6 @@
 ./scripts/feeds update -a
 ./scripts/feeds install -a
 
-# 可选但推荐：应用 ZX279128S 的 LuCI 适配补丁
-# （Cortex-A9 / 频率显示、概览 PPE 计数、防火墙卸载选项、状态页 ACL）
-git -C feeds/luci apply "$(pwd)/docs/patches/luci-zx279128s.patch"
-
 cat > .config <<'EOF'
 CONFIG_TARGET_zx279128=y
 CONFIG_TARGET_zx279128_generic=y
@@ -66,12 +62,12 @@ CONFIG_TARGET_zx279128_generic_DEVICE_zte_zxhn-z500=y
 EOF
 
 make defconfig
-# 如需 Web 管理页，在 menuconfig 中勾选 luci / luci-theme-design 等
-# （以及 zte-iptv 等 overlay 插件，见下文空间说明）
+# 精简 LuCI（luci-light、luci-theme-design、中文包）已由默认 profile 编入；
+# 如需 zte-iptv 等其它插件，可在 menuconfig 中追加（见下文空间说明）
 make -j$(nproc)
 ```
 
-> 仓库当前默认的 ZXHN Z500 profile 只编入基础路由和 Wi-Fi 驱动，不默认勾选 LuCI；请按需在 `.config` 或 `menuconfig` 中启用 LuCI 与插件。LuCI 补丁按 `feeds.conf.default` 当前固定的 `fxfall/luci` 提交生成，若之后 feed 更新导致补丁上下文变化，请手工合入相同修改。
+> 仓库当前默认的 ZXHN Z500 profile 已编入基础路由、Wi-Fi 驱动/固件和精简 LuCI（`luci-light`、`luci-theme-design`、中文语言包及 `luci-app-package-manager`）；ZX279128S 的 CPU/温度/PPE 状态页适配由 `feeds.conf.default` 当前固定的 `fxfall/luci` 提供，无需手工给 LuCI feed 打补丁。
 
 产物位于 `bin/targets/zx279128/generic/`，包含：
 
@@ -79,9 +75,9 @@ make -j$(nproc)
 - `*-initramfs.uImage`：U-Boot TFTP 使用的内存固件，legacy uImage，`Load/Entry = 0x42800040`；
 - 编译中间目录中的内核 legacy uImage 也可用于 6.1 / 6.2 的手工恢复流程。
 
-> **持久化启动依赖内嵌 boot initramfs**：U-Boot 默认传入 `root=/dev/mtdblock8 ro rootfstype=jffs2`，而 ZWRT 的 rootfs 实际在 `mtd9 openwrt`，因此 `kernel2` 内必须嵌入一个最小 `/init`。本仓库在 `include/kernel-defaults.mk` 中为 `zx279128s` 设置 `CONFIG_INITRAMFS_SOURCE=$(LINUX_DIR)/zx279128s-initramfs`，源目录为 `target/linux/zte/files/zx279128s-initramfs/`。该 `/init` 会挂载 `mtd9` squashfs、附加并挂载 `mtd10 rootfs_data` UBI overlay，然后 `switch_root` 到持久化系统。若缺少这段内嵌 initramfs，U-Boot 虽能校验并 `bootm` 新内核，但会停在 `VFS: Unable to mount root fs on unknown-block(31,8)` panic。
+> **持久化启动依赖内嵌 boot initramfs**：U-Boot 默认传入 `root=/dev/mtdblock8 ro rootfstype=jffs2`，而 ZWRT 的 rootfs 实际在 `mtd9 openwrt`，因此 `kernel2` 内必须嵌入一个最小 `/init`。本 target 在 `target/linux/zx279128/Makefile` 中通过 `Kernel/SetNoInitramfs` 将 `target/linux/zx279128/initramfs/init.c` 静态编译并设置为 `CONFIG_INITRAMFS_SOURCE`（不修改 `include/kernel-defaults.mk`）。该 `/init` 会挂载 `mtd9` squashfs、附加并挂载 `mtd10 rootfs_data` UBI overlay，然后 `switch_root` 到持久化系统。若缺少这段内嵌 initramfs，U-Boot 虽能校验并 `bootm` 新内核，但会停在 `VFS: Unable to mount root fs on unknown-block(31,8)` panic。
 
-> 如需 Web 管理页，请在 `.config` 中勾选 LuCI / `luci-theme-design` 等包。注意 `mtd9 openwrt` 只有 8 MiB，`mtd9` 中的 squashfs rootfs 必须保持精简，大插件安装到 `/overlay`（`mtd10`，约 66 MiB）。
+> 默认 profile 已包含精简 LuCI，无需额外勾选。注意 `mtd9 openwrt` 只有 8 MiB，`mtd9` 中的 squashfs rootfs 必须保持精简，大插件安装到 `/overlay`（`mtd10`，约 66 MiB）。
 
 ## 四、进入原厂 U-Boot
 
@@ -244,7 +240,7 @@ sha256sum /dev/mtd9
 | `root` | squashfs 根文件系统（不超过 `0x800000`），写入 `mtd9 openwrt` |
 | `vendor_header` | 512 字节版本头，写入 `mtd13 vendor_header`（仅前 `0x200` 字节有效） |
 
-打包与校验规则（`target/linux/zte/mkfw/zx279128s-mkfw.py`）：
+打包与校验规则（`target/linux/zx279128/mkfw/zx279128-mkfw.py`）：
 
 - `kernel` 开头的 uImage 必须为 `Load/Entry = 0x40008000` 的 legacy uImage，长度不超过 `0x37fdcc`。
 - `vendor_header` 以原机 stock 头部为模板，动态写入 `crc32(kernel2[0x20 : 0x20 + 0x37fdcc])` 到 `+0x3c`，并重算 `+0xa4`（头部前 `0xa4` 字节 CRC）与 `+0x1fc`（头部前 `0x1fc` 字节 CRC）。
@@ -307,7 +303,7 @@ dmesg | grep -E 'spi-nand|zx279128s|zx-qspi|flow' | tail -n 40
 
 ## 九、已知限制
 
-- MT7613BE / MT7603E 无线驱动已编入内核与镜像，但尚未完成真机无线验证。
+- MT7613BE（5 GHz，使用 MT7663 固件）与 MT7603E（2.4 GHz）驱动、固件及 `wifi` mtd EEPROM 校准节点已编入，尚未完成当前重构版本的恢复真机无线验证。
 - 无物理 USB；`slot_b` / `slot_c` 暂未启用，不作恢复路径依赖。
 - 单文件 `sysupgrade` 只写 `mtd8 kernel2` / `mtd9 openwrt` / `mtd13 vendor_header`，不擦除 `mtd10 rootfs_data`；因此不能通过升级勾选“不保留配置”来清空 overlay，需要重置时请在升级后执行 `firstboot`。
 - 8 MiB `mtd9` 空间有限；LuCI、`prplmesh` 等较大组件建议安装或放到 `mtd10` overlay。

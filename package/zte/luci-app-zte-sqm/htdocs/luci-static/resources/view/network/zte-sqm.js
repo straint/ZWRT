@@ -163,14 +163,16 @@ var WEIGHT_PRESETS = [
 	{ id: 'equal',   label: '八队列均分',   weights: [16384,  16384, 16384, 16384, 16384, 16384, 16384, 16384] }
 ];
 
-function matchWeightPreset(weightsArr, ignoreQ0) {
+function matchWeightPreset(weightsArr, strictMaskOrBool) {
 	if (!Array.isArray(weightsArr) || weightsArr.length < 8)
 		return null;
-	var startIdx = ignoreQ0 ? 1 : 0;
+	var sMask = (typeof strictMaskOrBool === 'number') ? (strictMaskOrBool & 0xff) : (strictMaskOrBool ? 1 : 0);
 	for (var i = 0; i < WEIGHT_PRESETS.length; i++) {
 		var pr = WEIGHT_PRESETS[i];
 		var ok = true;
-		for (var q = startIdx; q < 8; q++) {
+		for (var q = 0; q < 8; q++) {
+			if ((sMask & (1 << q)) !== 0)
+				continue;
 			if (Number(weightsArr[q]) !== Number(pr.weights[q])) {
 				ok = false;
 				break;
@@ -1069,6 +1071,11 @@ return view.extend({
 			wanPhys = rawWan.split('.')[0];
 		if (!wanPhys && hasPon)
 			wanPhys = 'pon';
+		var wanDlPipeRate = 0;
+		shapers.forEach(function(sh) {
+			if (sh && (sh.queue === 'wan_dl_pipe' || Number(sh.queue) === 9))
+				wanDlPipeRate = Number(sh.rate_kbps) || 0;
+		});
 		var ul = 0, dl = 0, eth0Fallback = 0;
 		portShapers.forEach(function(sh) {
 			var ifn = String(sh.iface || '').trim();
@@ -1084,6 +1091,8 @@ return view.extend({
 				ul = rate;
 			}
 		});
+		if (wanDlPipeRate > 0)
+			dl = wanDlPipeRate;
 		if (!dl && eth0Fallback > 0)
 			dl = eth0Fallback;
 		return { ul: ul, dl: dl, active: true };
@@ -1413,7 +1422,7 @@ return view.extend({
 		var weightsStr = uci.get('sqm-npu', 'wan', 'wan_weights') || '245760 65536 65536 16384 16384 16384 4096 1536';
 		var uciWeights = Array.isArray(cfg.uci_weights) && cfg.uci_weights.length === 8
 			? cfg.uci_weights.map(function(x) { return Number(x) || 16384; })
-			: weightsStr.trim().split(/\s+/).map(function(x) { return parseInt(x, 10) || 16384; });
+			: weightsStr.trim().split(/[\s,]+/).map(function(x) { return parseInt(x, 10) || 16384; });
 		while (uciWeights.length < 8) uciWeights.push(16384);
 		var curWeights = [];
 		var presetBasis = [];
@@ -1423,7 +1432,7 @@ return view.extend({
 			curWeights.push(draftW > 0 ? draftW : (queueSplit && liveW > 0 ? liveW : 4096));
 			presetBasis.push(draftW > 0 ? draftW : (queueSplit && liveW > 0 ? liveW : uciWeights[wi]));
 		}
-		var activePresetId = matchWeightPreset(presetBasis, Boolean(cfg.strict_q0));
+		var activePresetId = matchWeightPreset(presetBasis, (cfg.strict_mask != null ? Number(cfg.strict_mask) : (cfg.strict_q0 ? 1 : 0)) || 0);
 
 		var appHits = Array.isArray(st.app_hits) ? st.app_hits : [];
 		/* 优先用 mac-snap 每终端 apps[] 按应用合并；无客户端数据时回退 status.app_hits */
@@ -1461,13 +1470,16 @@ return view.extend({
 					])
 				]),
 				E('div', { 'class': 'zsqm-card' }, [
-					E('div', { 'class': 'zsqm-kpi-lbl' }, '上下行硬件整形带宽'),
+					E('div', { 'class': 'zsqm-kpi-lbl' }, '上下行硬件整形与 L4S 管道'),
 					E('div', { 'class': 'zsqm-kpi-val' },
 						rates.active ? ('↑ ' + fmtKbps(rates.ul) + ' · ↓ ' + fmtKbps(rates.dl)) : '未启用 (硬件线速)'),
 					E('div', { 'class': 'zsqm-kpi-foot' },
-						ar && ar.running
+						(ar && ar.running
 							? ('Autorate [' + (ar.state || 'hold') + '] · RTT ' + (Number(ar.rtt_ms) || 0).toFixed(1) + ' ms')
-							: ('接口 ' + (cfg.wan_phys ? (cfg.wan_dev + ' (' + cfg.wan_phys + ((cfg.wan_is_usb || /^usb/.test(cfg.wan_phys)) ? ' · 1Gbps 硬件环回' : '') + ')') : (cfg.wan_dev || '自动探测'))))
+							: ('接口 ' + (cfg.wan_phys ? (cfg.wan_dev + ' (' + cfg.wan_phys + ((cfg.wan_is_usb || /^usb/.test(cfg.wan_phys)) ? ' · 1Gbps 硬件环回' : '') + ')') : (cfg.wan_dev || '自动探测')))) +
+						(enabled && rates.dl > 0
+							? (cfg.dl_pipe_mode === 'ssch' ? ' · LAN SSCH' : (' · PLCR4095' + (cfg.ecn_ce_mark !== false ? (' L4S-ECN(' + (cfg.ecn_cir_pct || 85) + '%)') : '')))
+							: ''))
 				]),
 				E('div', { 'class': 'zsqm-card' }, [
 					E('div', { 'class': 'zsqm-kpi-lbl' }, '硬件令牌桶与终端管控'),
@@ -1508,7 +1520,8 @@ return view.extend({
 					var qd = qs[idx] || { flows: 0, pkts: 0, bytes: 0, weight: curWeights[idx] };
 					var b = Number(qd.bytes) || 0;
 					var pct = totalBytes > 0 ? Math.min(100, (b * 100) / totalBytes) : 0;
-					var isSp = queueSplit && (idx === 0 && cfg.strict_q0);
+					var sMask = (cfg.strict_mask != null ? Number(cfg.strict_mask) : (cfg.strict_q0 ? 1 : 0)) || 0;
+					var isSp = queueSplit && ((sMask & (1 << idx)) !== 0);
 					return E('div', { 'class': 'zsqm-qrow' }, [
 						E('div', { 'style': 'display:flex;align-items:center;gap:7px;font-weight:600;' }, [
 							E('span', { 'style': 'width:9px;height:9px;border-radius:50%;background:' + qm.color + ';display:inline-block;' }),
@@ -1534,7 +1547,8 @@ return view.extend({
 				E('div', { 'class': 'zsqm-sec-hd' }, [
 					E('div', { 'class': 'zsqm-sec-title' }, '实时 OAF 规则识别命中排行（分类 · 中文应用名称）'),
 					E('span', { 'class': 'zsqm-muted' },
-						'域名匹配 ' + (cnt.dpi_sni || 0) + ' · 七层特征匹配 ' + (cnt.dpi_sig || 0) +
+						'域名匹配 ' + (cnt.dpi_sni || 0) + ' (QUIC ' + (cnt.dpi_quic_sni || 0) + ') · 七层特征匹配 ' + (cnt.dpi_sig || 0) +
+						' · 硬件大象/PCDN降级 ' + ((Number(cnt.demotions_elephant) || 0) + (Number(cnt.demotions_retroactive) || 0)) +
 						(appRank.mode === 'merge'
 							? (' · 已合并 ' + appRank.items.length + ' 个应用 / ' + appRank.clientCount + ' 台终端')
 							: (appRank.mode === 'legacy' ? ' · 设备侧全局聚合（无终端明细）' : '')))
@@ -4054,16 +4068,31 @@ return view.extend({
 		var joined = draft.map(String).join(' ');
 		self.weightDraft = draft;
 		self.syncFormMapField('wan_weights', joined, false, true);
-		var strictEl = (typeof document !== 'undefined')
-			? (document.getElementById('widget.cbid.sqm-npu.wan.strict_q0') ||
-			   document.querySelector('[name="cbid.sqm-npu.wan.strict_q0"]'))
+		var formMask = (self.wanSection && typeof self.wanSection.formvalue === 'function')
+			? self.wanSection.formvalue('wan', 'strict_mask')
 			: null;
-		var strict = strictEl
-			? (strictEl.checked ? '1' : '0')
-			: (uci.get('sqm-npu', 'wan', 'strict_q0') === '1' ? '1' : '0');
+		var maskEl = (formMask == null && typeof document !== 'undefined')
+			? (document.getElementById('widget.cbid.sqm-npu.wan.strict_mask') ||
+			   document.querySelector('[name="cbid.sqm-npu.wan.strict_mask"]'))
+			: null;
+		var fromForm = (formMask != null) || !!(maskEl && typeof maskEl.value === 'string');
+		var rawMask = (formMask != null)
+			? String(formMask).trim()
+			: ((maskEl && typeof maskEl.value === 'string')
+				? String(maskEl.value).trim()
+				: String(uci.get('sqm-npu', 'wan', 'strict_mask') || '').trim());
+		var strictMask = 0;
+		if (/^(?:0x[0-9a-fA-F]{1,2}|[0-9]{1,3})$/.test(rawMask)) {
+			var parsedMask = parseInt(rawMask, (rawMask.indexOf('0x') === 0 || rawMask.indexOf('0X') === 0) ? 16 : 10);
+			if (!isNaN(parsedMask) && parsedMask >= 0 && parsedMask <= 255)
+				strictMask = parsedMask;
+		}
+		if (!fromForm && strictMask === 0 && uci.get('sqm-npu', 'wan', 'strict_q0') === '1')
+			strictMask = 1;
+		var strictArg = String(strictMask);
 		var splitLive = !!(self.lastStatus && self.lastStatus.config && self.lastStatus.config.queue_split);
 		return self.runCtlAndRefresh(
-			['set-weights'].concat(joined.split(' ')).concat([strict]),
+			['set-weights'].concat(joined.split(' ')).concat([strictArg]),
 			splitLive
 				? _('Updated NPU Q0–Q7 scheduler weights without flushing hardware flows.')
 				: '已保存 Q0–Q7 队列权重配置；当前处于均匀队列状态，加载 OAF 规则并激活队列划分后自动生效。'
@@ -4254,14 +4283,78 @@ return view.extend({
 
 		var m = new form.Map('sqm-npu', '', '');
 		var s = m.section(form.NamedSection, 'wan', 'wan', '核心流控与高级参数配置');
+		self.wanSection = s;
 		s.addremove = false;
 		s.anonymous = true;
 
 		s.tab('basic', '基础设置');
+		s.tab('hqos', 'L4S 与色敏 H-QoS');
 		s.tab('autorate', '动态调速 (Autorate)');
 		s.tab('advanced', '高级参数');
 
 		var o;
+
+		var validateEightInts = function(value, min, max, label, sepRe) {
+			var v = String(value == null ? '' : value).trim();
+			if (!v) return true;
+			var parts = v.split(sepRe || /[\s,]+/);
+			if (parts.length !== 8)
+				return label + ' 需要恰好 8 个整数（Q0–Q7）。';
+			for (var i = 0; i < parts.length; i++) {
+				if (!/^\d+$/.test(parts[i]))
+					return label + ' 只能包含整数。';
+				var nv = Number(parts[i]);
+				if (nv < min || nv > max)
+					return label + ' 每个值必须在 ' + min + '–' + max + ' 之间。';
+			}
+			return true;
+		};
+		var readPcqFormNumber = function(section_id, optName) {
+			var fv = s.formvalue(section_id, optName);
+			if (fv == null)
+				fv = uci.get('sqm-npu', section_id, optName);
+			var raw = String(fv == null ? '' : fv).trim();
+			if (raw === '')
+				return { valid: true, num: 0 };
+			if (!/^\d+$/.test(raw))
+				return { valid: false, num: 0 };
+			var n = Number(raw);
+			return isFinite(n) ? { valid: true, num: n } : { valid: false, num: 0 };
+		};
+		var pcqRevalidating = false;
+		var validatePcqPair = function(dir, which) {
+			return function(section_id, value) {
+				var raw = String(value == null ? '' : value).trim();
+				if (raw !== '' && !/^\d+$/.test(raw))
+					return true;
+				var v = raw === '' ? 0 : Number(raw);
+				if (!isFinite(v) || v < 0)
+					return true;
+				var otherName = (which === 'cir') ? ('pcq_' + dir + '_pir_kbps') : ('pcq_' + dir + '_cir_kbps');
+				var otherRes = readPcqFormNumber(section_id, otherName);
+				if (!otherRes.valid)
+					return true;
+				var cir = (which === 'cir') ? v : otherRes.num;
+				var pir = (which === 'pir') ? v : otherRes.num;
+				var err = true;
+				if (pir <= 0 && cir > 0)
+					err = _('Peak PIR 必须大于 0（CIR 已配置时不能将 PIR 设为 0）。');
+				else if (pir > 0 && cir > pir)
+					err = _('Guaranteed CIR 不能大于 Peak PIR。');
+				if (err === true && !pcqRevalidating) {
+					var otherOpt = s.getOption(otherName);
+					if (otherOpt && typeof otherOpt.triggerValidation === 'function') {
+						pcqRevalidating = true;
+						try {
+							otherOpt.triggerValidation(section_id);
+						} finally {
+							pcqRevalidating = false;
+						}
+					}
+				}
+				return err;
+			};
+		};
 
 		/* --- Tab 1: Basic Setup (Zero Built-in Rules, Dual-Gated Queue Split) --- */
 		o = s.taboption('basic', form.Flag, 'enabled', _('Enable SQM'),
@@ -4343,10 +4436,6 @@ return view.extend({
 		o.depends('autorate', '1');
 
 		/* --- Tab 3: Advanced Parameters --- */
-		o = s.taboption('advanced', form.Flag, 'strict_q0', _('Enable Q0 Strict Priority (SP) scheduler'),
-			'仅在加载 OAF 规则并激活队列划分时生效。');
-		o.default = '0';
-
 		o = s.taboption('advanced', form.Value, 'q0_cap_percent', _('Q0 control queue safety cap (%)'),
 			'队列划分生效时防止异常 Q0 流量饿死 Q1–Q7 队列。');
 		o.datatype = 'range(5,80)';
@@ -4355,6 +4444,9 @@ return view.extend({
 		o = s.taboption('advanced', form.Value, 'wan_weights', _('WAN Q0–Q7 DWRR weights'),
 			'8 个空格分隔整数（范围 1–262143，仅在加载 OAF 规则划分队列后下发硬件；未划分时固定为 4096 均匀量子）。');
 		o.default = '245760 65536 65536 16384 16384 16384 4096 1536';
+		o.validate = function(section_id, value) {
+			return validateEightInts(value, 1, 262143, 'WAN Q0–Q7 DWRR weights', /[\s,]+/);
+		};
 
 		o = s.taboption('advanced', form.Value, 'ds_bt_percent', _('Downstream Q7 BT shared cap (%)'),
 			'下行 Q7 (@bt/@q7) 共享硬件令牌桶占总下行带宽的百分比（10–95%，需设置「下载限速 > 0」）。');
@@ -4377,12 +4469,120 @@ return view.extend({
 		o.value('2', '信任全部内网设备 DSCP（OAF 规则始终优先）');
 		o.default = '0';
 
+		/* --- Tab 2: L4S Zero-Loss ECN & Color-Aware H-QoS (v6.1) --- */
+		o = s.taboption('hqos', form.ListValue, 'dl_pipe_mode', _('WAN Downstream Shaping Pipeline'),
+			'PLCR 4095 独立下行根管道仅对 WAN 入向流量控速与 L4S 打标，彻底释放 2.5G 内网 LAN ↔ Wi-Fi / NAS 线速互访。');
+		o.value('plcr', 'PLCR 4095 独立 WAN 下行管道（推荐：释放 2.5G 内网满速 + 支持 L4S ECN）');
+		o.value('ssch', '传统 LAN 端口 SSCH 整形器（兼容回退模式）');
+		o.default = 'plcr';
+
+		o = s.taboption('hqos', form.Flag, 'ecn_ce_mark', _('Enable Hardware Zero-Loss L4S ECN CE Marking'),
+			'当速率处于 CIR 与 PIR 之间（PLCR Yellow）时，NPU 微码对支持 ECN (ECT0/ECT1) 的 IPv4/IPv6 报文原地改写 CE (0b11) 并增量修正校验和，实现零丢包降窗。');
+		o.default = '1';
+		o.depends('dl_pipe_mode', 'plcr');
+
+		o = s.taboption('hqos', form.Value, 'ecn_cir_pct', _('L4S ECN Marking Threshold CIR (% of Download PIR)'),
+			'下行流量超过该承诺比例（CIR）进入 Yellow 区间即触发硬件零丢包 ECN CE 打标；超过 100% PIR（Red）才执行尾丢包。');
+		o.datatype = 'range(50,100)';
+		o.default = '85';
+		o.depends({ dl_pipe_mode: 'plcr', ecn_ce_mark: '1' });
+
+		o = s.taboption('hqos', form.Value, 'pcq_down_cir_kbps', _('Per-Client H-QoS Downlink Guaranteed CIR (kbit/s)'),
+			'单终端第一级色敏令牌桶（0x53540000）下行保底带宽 CIR；需 ≤ PIR（填 0 表示按下行 PIR 单速限速，仅 PIR=0 才关闭动态单终端桶）。');
+		o.datatype = 'range(0,10000000)';
+		o.default = '0';
+		o.validate = validatePcqPair('down', 'cir');
+
+		o = s.taboption('hqos', form.Value, 'pcq_down_pir_kbps', _('Per-Client H-QoS Downlink Peak PIR (kbit/s)'),
+			'单终端空闲借用峰值下行上限 PIR（填 0 关闭动态单终端下行限速；配置 CIR 时必须 ≥ CIR 且 > 0）。');
+		o.datatype = 'range(0,10000000)';
+		o.default = '0';
+		o.validate = validatePcqPair('down', 'pir');
+
+		o = s.taboption('hqos', form.Value, 'pcq_up_cir_kbps', _('Per-Client H-QoS Uplink Guaranteed CIR (kbit/s)'),
+			'单终端第一级色敏令牌桶上行保底带宽 CIR（需 ≤ PIR；填 0 表示等同于上行 PIR）。');
+		o.datatype = 'range(0,10000000)';
+		o.default = '0';
+		o.validate = validatePcqPair('up', 'cir');
+
+		o = s.taboption('hqos', form.Value, 'pcq_up_pir_kbps', _('Per-Client H-QoS Uplink Peak PIR (kbit/s)'),
+			'单终端上行峰值带宽上限 PIR（填 0 关闭动态单终端上行限速；配置 CIR 时必须 ≥ CIR 且 > 0）。');
+		o.datatype = 'range(0,10000000)';
+		o.default = '0';
+		o.validate = validatePcqPair('up', 'pir');
+
+		o = s.taboption('hqos', form.Value, 'strict_mask', _('Multi-Queue Strict Priority Bitmap (strict_mask)'),
+			'8 位硬件 SP 队列掩码（0=全 DWRR，1=仅 Q0 SP，3=Q0+Q1 双 SP 语音/EF，7=Q0–Q2 实时优先；支持 0–255 整数）。');
+		o.value('0', '0 — 全部 Q0–Q7 使用 DWRR 权重调度');
+		o.value('1', '1 (0x01) — 仅 Q0 控制队列绝对优先 (SP)');
+		o.value('3', '3 (0x03) — Q0 控制 + Q1 游戏/VoIP 双队列绝对优先 (SP)');
+		o.value('7', '7 (0x07) — Q0–Q2 实时/会议三队列绝对优先 (SP)');
+		o.datatype = 'range(0,255)';
+		o.default = '0';
+		o.optional = false;
+		o.rmempty = false;
+		o.cfgvalue = function(section_id) {
+			var sm = uci.get('sqm-npu', section_id, 'strict_mask');
+			var raw = sm == null ? '' : String(sm).trim();
+			var parsed = 0;
+			if (/^(?:0x[0-9a-fA-F]{1,2}|[0-9]{1,3})$/.test(raw)) {
+				var v = parseInt(raw, (raw.indexOf('0x') === 0 || raw.indexOf('0X') === 0) ? 16 : 10);
+				if (!isNaN(v) && v >= 0 && v <= 255)
+					parsed = v;
+			}
+			if (parsed > 0)
+				return String(parsed);
+			return uci.get('sqm-npu', section_id, 'strict_q0') === '1' ? '1' : '0';
+		};
+		o.write = function(section_id, formvalue) {
+			var v = String(formvalue == null ? '' : formvalue).trim();
+			if (v === '')
+				v = '0';
+			uci.set('sqm-npu', section_id, 'strict_mask', v);
+			uci.unset('sqm-npu', section_id, 'strict_q0');
+		};
+
+		o = s.taboption('hqos', form.Value, 'wan_q_caps_pct', _('Per-Queue Uplink Shaper Caps Q0–Q7 (% CSV)'),
+			'可选：8 个空格分隔百分比（0–100，如 "25 40 0 0 0 0 80 50"），分别限制 WAN 上行 Q0–Q7 单队列最大带宽占比（0 表示不限该队列，留空仅使用高级参数中的 Q0 上限）。');
+		o.optional = true;
+		o.validate = function(section_id, value) {
+			var v = String(value || '').trim();
+			if (!v) return true;
+			var parts = v.split(/[\s,;]+/);
+			if (parts.length > 8) return _('At most 8 queue percentage values (Q0–Q7) are allowed.');
+			for (var i = 0; i < parts.length; i++) {
+				if (!/^\d+$/.test(parts[i]) || Number(parts[i]) > 100)
+					return _('Each queue cap percentage must be an integer between 0 and 100.');
+			}
+			return true;
+		};
+
+		o = s.taboption('hqos', form.Flag, 'pon_secsch_enable', _('Enable PON Stage-2 T-CONT SECSCH Scheduler'),
+			'仅在 GPON/XG-PON/XGS-PON/10G-EPON 光口上联下生效（电口/USB WAN 自动忽略），激活硬件 0x28340 二级 SP+WRR 光口调度。');
+		o.default = '0';
+
+		o = s.taboption('hqos', form.Value, 'pon_sp_qmask', _('PON SECSCH SP Queue Mask'),
+			'光口二级调度 SP 队列位图（如 0x03 表示 T-CONT 内 Q0+Q1 严格优先，其余队列自动归入正交 WRR 组）。');
+		o.value('0x01', '0x01 — 仅 Q0 严格优先');
+		o.value('0x03', '0x03 — Q0 + Q1 双队列严格优先（推荐）');
+		o.value('0x07', '0x07 — Q0–Q2 三队列严格优先');
+		o.default = '0x03';
+		o.depends('pon_secsch_enable', '1');
+
+		o = s.taboption('hqos', form.Value, 'pon_wrr_weights', _('PON SECSCH WRR Weights (Q0–Q7)'),
+			'8 个空格分隔整数（范围 0–127；SP 掩码命中的队列自动置 0，非 SP 队列自动保底 ≥1）。');
+		o.default = '0 0 64 32 16 16 8 4';
+		o.depends('pon_secsch_enable', '1');
+		o.validate = function(section_id, value) {
+			return validateEightInts(value, 0, 127, 'PON SECSCH WRR weights', /[\s,;]+/);
+		};
+
 		o = s.taboption('advanced', form.Flag, 'wash_dscp_up', _('Hardware Egress DSCP Wash (WAN Upload → CS0)'),
-			'通过 NPU 硬件流表零开销将上行 WAN 出口 DSCP 清零为 CS0（自动跳过 ECN 流与白名单设备，均衡模式下亦可生效）。');
+			'通过 NPU 12 点位 6-bit 硬件微码零开销将上行高 6 位 DSCP 清零为 CS0，原生无损保留低 2 位 ECN (ECT/CE) 拥塞标记。');
 		o.default = '0';
 
 		o = s.taboption('advanced', form.Flag, 'wash_dscp_down', _('Hardware Ingress DSCP Wash (WAN Download → CS0)'),
-			'通过 NPU 硬件流表零开销将下行入内网 DSCP 清零为 CS0（自动跳过 ECN 流与白名单设备，防止运营商脏 DSCP 干扰内网 Wi-Fi WMM）。');
+			'通过 NPU 12 点位 6-bit 硬件微码零开销将下行高 6 位 DSCP 清零为 CS0，防止脏 DSCP 干扰 Wi-Fi WMM 且无损保留 L4S ECN CE 标记。');
 		o.default = '0';
 
 		o = s.taboption('advanced', form.Flag, 'enable_oaf_db', '启用外部编译规则库 (/etc/sqm-npu/oaf.db)',
