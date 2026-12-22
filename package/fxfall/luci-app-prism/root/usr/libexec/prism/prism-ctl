@@ -1041,7 +1041,32 @@ load_uci_cfg() {
 		blacklist|whitelist) ;;
 		*) CFG_ACL_MODE="disabled" ;;
 	esac
+	config_get CFG_PPU_DPORT config ppu_dport "1"
+	config_get CFG_DL_DIRECT config dl_direct "1"
+	config_get CFG_SQM_TUNNEL_QOS config sqm_tunnel_qos "1"
+	config_get CFG_KTLS_TX config ktls_tx "1"
+	config_get CFG_XFRMI_DEV config xfrmi_dev ""
+	config_get CFG_XFRMI_IF_ID config xfrmi_if_id ""
+	case "$CFG_XFRMI_DEV" in
+		''|*[!A-Za-z0-9._-]*) CFG_XFRMI_DEV="" ;;
+		*) [ "${#CFG_XFRMI_DEV}" -lt 16 ] || CFG_XFRMI_DEV="" ;;
+	esac
+	case "$CFG_XFRMI_IF_ID" in
+		''|*[!0-9xXa-fA-F]*) CFG_XFRMI_IF_ID="" ;;
+	esac
 	UCI_CFG_LOADED=1
+}
+
+ensure_xfrmi_dev_up() {
+	[ -n "$CFG_XFRMI_DEV" ] || return 0
+	if [ ! -d "/sys/class/net/$CFG_XFRMI_DEV" ] && [ -n "$CFG_XFRMI_IF_ID" ]; then
+		ip link add "$CFG_XFRMI_DEV" type xfrm if_id "$CFG_XFRMI_IF_ID" 2>/dev/null || true
+	fi
+	if [ -d "/sys/class/net/$CFG_XFRMI_DEV" ]; then
+		ip link set "$CFG_XFRMI_DEV" up 2>/dev/null || true
+		sysctl -w "net.ipv4.conf.${CFG_XFRMI_DEV}.rp_filter=0" >/dev/null 2>&1 || true
+	fi
+	return 0
 }
 
 safe_core_target_path() {
@@ -2068,7 +2093,7 @@ EOF
 	YAML_FAKEIP_SEEN="
 "
 	config_list_foreach config fakeip_filter append_yaml_fakeip_filter_item "$out"
-	if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ]; then
+	if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ] && [ "$ACL_EFF_WAN_MODE" != "whitelist" ]; then
 		append_yaml_fakeip_filter_item "+.cn" "$out"
 		append_yaml_fakeip_filter_item "+.china" "$out"
 		[ "$has_geosite" -eq 1 ] && append_yaml_fakeip_filter_item "geosite:cn" "$out"
@@ -2114,7 +2139,7 @@ EOF
 	else
 		printf '      - "223.5.5.5#DIRECT"\n      - "119.29.29.29#DIRECT"\n' >> "$out"
 	fi
-	if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ]; then
+	if [ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ] && [ "$ACL_EFF_WAN_MODE" != "whitelist" ]; then
 		local pol_keys='"+.cn,+.china"'
 		[ "$has_geosite" -eq 1 ] && pol_keys='"+.cn,+.china,geosite:cn"'
 		printf '    %s:\n' "$pol_keys" >> "$out"
@@ -2426,6 +2451,31 @@ EOF
 	' >> "$out"
 
 	rm -f "$crules_file"
+	if [ -n "$CFG_XFRMI_DEV" ] && ! grep -Eq 'name:[[:space:]]*["\047]?XFRMI-DIRECT["\047]?([[:space:],}]|$)' "$out" 2>/dev/null; then
+		local out_xf="${out}.xf"
+		awk -v xdev="$CFG_XFRMI_DEV" '
+			BEGIN { done_p = 0; line_p = sprintf("  - { name: \"XFRMI-DIRECT\", type: direct, interface-name: \"%s\", udp: true }", xdev) }
+			!done_p && /^proxies:[[:space:]]*\[[[:space:]]*\][[:space:]]*(#.*)?$/ {
+				print "proxies:"
+				print line_p
+				done_p = 1
+				next
+			}
+			!done_p && /^proxies:[[:space:]]*(#.*)?$/ {
+				print $0
+				print line_p
+				done_p = 1
+				next
+			}
+			{ print $0 }
+			END {
+				if (!done_p) {
+					print "proxies:"
+					print line_p
+				}
+			}
+		' "$out" > "$out_xf" && mv -f "$out_xf" "$out" || rm -f "$out_xf"
+	fi
 	mv -f "$out" "$dst_yaml"
 	if [ "$record_state" = "1" ]; then
 		write_atomic_runtime_val "$RUNTIME_DIR/effective_stack" "$CFG_TUN_STACK" || true
@@ -2543,6 +2593,8 @@ write_runtime_singbox_json_to() {
 		PRISM_CN_DNS="$cn_dns_nl" \
 		PRISM_PROXY_DNS="$proxy_dns_nl" \
 		PRISM_FAKEIP_FILTER="$fake_flt_nl" \
+		PRISM_LOCAL_DNS_NAMES="$(collect_mihomo_local_dns_names)" \
+		PRISM_XFRMI_DEV="$CFG_XFRMI_DEV" \
 		PRISM_CUSTOM_RULES="$crules_nl" \
 		PRISM_ACL_WAN_MODE="$ACL_EFF_WAN_MODE" \
 		PRISM_ACL_WAN_V4="$ACL_WAN_V4_YAML" \
@@ -3345,6 +3397,13 @@ build_and_apply_firewall() {
 	if [ "$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || echo 0)" = "1" ]; then
 		sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
 	fi
+	sysctl -w net.core.rmem_max=2097152 net.core.wmem_max=2097152 >/dev/null 2>&1 || true
+	if [ "${CFG_NPU_OFFLOAD:-1}" = "1" ] && [ -d /sys/module/zx279133_ipsec/parameters ]; then
+		echo 1 > /sys/module/zx279133_ipsec/parameters/cached_arena 2>/dev/null || true
+		echo 150 > /sys/module/zx279133_ipsec/parameters/spin_us 2>/dev/null || true
+		echo 1 > /sys/module/zx279133_ipsec/parameters/coal_pkts 2>/dev/null || true
+		echo 1 > /sys/module/zx279133_ipsec/parameters/coal_ticks 2>/dev/null || true
+	fi
 	ip route replace "${CFG_FAKE4:-198.18.0.0/15}" dev "$CFG_TUN_DEV" 2>/dev/null || true
 	del_ip_rules_by_pref "" "$RT_PREF"
 	ip rule add fwmark "${FWMARK_HEX}/${FWMARK_MASK}" lookup "$RT_TABLE" pref "$RT_PREF"
@@ -3382,86 +3441,121 @@ build_and_apply_firewall() {
 		printf 'dataplane=%s\n' "$eff_mode"
 	} > "$APPLIED_STATE_FILE"
 
+	ensure_xfrmi_dev_up
 	if [ "$CFG_NPU" = "1" ]; then
-		local eff_npu_ports="$npu_ports"
-		if [ "$eff_mode" = "hybrid" ]; then
-			# In hybrid mode, bypass all TCP from NPU direct-TUN so TCP flows hit
-			# nftables TPROXY -> Mihomo *net.TCPConn -> Linux splice(2) zero-copy,
-			# while UDP/QUIC Fake-IP continues using NPU direct-TUN.
-			local hp="tcp:1-65535" hcnt=1 htok IFS_OLD="$IFS"
-			IFS=','
-			for htok in $npu_ports; do
-				case "$htok" in
-					''|tcp:*) continue ;;
-					udp:*) ;;
-					*) htok="udp:$htok" ;;
-				esac
-				case ",$hp," in
-					*,"$htok",*) continue ;;
-				esac
-				if [ "$hcnt" -lt 16 ]; then
-					hp="${hp},${htok}"
-					hcnt=$((hcnt + 1))
-				fi
-			done
-			IFS="$IFS_OLD"
-			eff_npu_ports="$hp"
-		fi
-		local lan_arg="" npu_cmd=""
+		local v2_dport_mode="all" v2_route_fib="1" v2_bypass_cn="0" v2_lan="br-lan"
+		[ "$dport_filter_active" = "1" ] && v2_dport_mode="custom"
+		[ "$CFG_MODE" = "direct" ] && v2_route_fib="0"
+		[ "$CFG_BYPASS_CN" = "1" ] && [ "$CFG_MODE" != "global" ] && v2_bypass_cn="1"
 		case "$primary_lan" in
 			''|*[!A-Za-z0-9._-]*) ;;
-			*) [ "${#primary_lan}" -lt 16 ] && lan_arg=" lan=$primary_lan" ;;
+			*) [ "${#primary_lan}" -lt 16 ] && v2_lan="$primary_lan" ;;
 		esac
-		if [ "$npu_acl_unsupported" = "1" ]; then
-			npu_tun_write "enable=0 bypass_ports=none bypass_ips=none acl_mode=blacklist acl_macs=none" || \
-				npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
-			log_msg "warn: NPU direct-TUN offload disabled for LAN ACL ($ACL_EFF_LAN_MODE, reason=$npu_acl_reason); falling back to nftables"
+		if [ -x "$MEM_TOOL" ] && "$MEM_TOOL" tun-sync \
+			--dev "$CFG_TUN_DEV" \
+			--lan "$v2_lan" \
+			--fwmark "$FWMARK_HEX" \
+			--fake4 "${CFG_FAKE4:-198.18.0.0/15}" \
+			--fake6 "${CFG_FAKE6:-fc00::/18}" \
+			--dataplane "$eff_mode" \
+			--dport-mode "$v2_dport_mode" \
+			--proxy-tcp "$proxy_tcp_dports" \
+			--proxy-udp "$proxy_udp_dports" \
+			--bypass-ports "$npu_ports" \
+			--bypass-cn "$v2_bypass_cn" \
+			--ipv6 "$CFG_IPV6" \
+			--cn4-file "$CFG_STORAGE/cn_ipv4.txt" \
+			--cn6-file "$CFG_STORAGE/cn_ipv6.txt" \
+			--wan-acl-mode "$ACL_EFF_WAN_MODE" \
+			--wan-v4 "$ACL_WAN_V4_YAML" \
+			--wan-v6 "$ACL_WAN_V6_YAML" \
+			--lan-acl-mode "$ACL_EFF_LAN_MODE" \
+			--lan-v4 "$ACL_LAN_V4" \
+			--lan-v6 "$ACL_LAN_V6" \
+			--lan-macs "$ACL_LAN_MAC" \
+			--ppu-dport "${CFG_PPU_DPORT:-1}" \
+			--dl-direct "${CFG_DL_DIRECT:-1}" \
+			--route-fib "$v2_route_fib" >/dev/null 2>&1; then
+			log_msg "NPU ZFP4 TUN v2 (0x0e) armed on $CFG_TUN_DEV (mode=$eff_mode dport=$v2_dport_mode ppu_dport=${CFG_PPU_DPORT:-1} dl_direct=${CFG_DL_DIRECT:-1} wan_acl=$ACL_EFF_WAN_MODE lan_acl=$ACL_EFF_LAN_MODE)"
 		else
-			local npu_fake6=""
-			npu_fake6="$(clamp_fakeip6_for_npu "${CFG_FAKE6:-fc00::/18}")"
-			npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=%s acl_mode=%s acl_macs=%s' \
-				"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "$npu_fake6" \
-				"${eff_npu_ports:-none}" "${npu_ips:-none}" "$npu_acl_mode" "${npu_macs:-none}")"
-			if [ "${#npu_cmd}" -gt 980 ]; then
-				if [ "$ACL_EFF_LAN_MODE" != "disabled" ]; then
-					npu_tun_write "enable=0 bypass_ports=none bypass_ips=none acl_mode=blacklist acl_macs=none" || \
-						npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
-					log_msg "warn: NPU direct-TUN offload disabled because ACL command exceeds 980 bytes; falling back to nftables"
-					npu_cmd=""
-				else
-					local fb_ports="none"
-					if [ "$eff_mode" = "hybrid" ] && [ "$CFG_BYPASS_QUIC" = "1" ]; then
-						fb_ports="tcp:1-65535,udp:443"
-					elif [ "$eff_mode" = "hybrid" ]; then
-						fb_ports="tcp:1-65535"
-					elif [ "$CFG_BYPASS_QUIC" = "1" ]; then
-						fb_ports="udp:443"
+			local eff_npu_ports="$npu_ports"
+			if [ "$eff_mode" = "hybrid" ]; then
+				local hp="tcp:1-65535" hcnt=1 htok IFS_OLD="$IFS"
+				IFS=','
+				for htok in $npu_ports; do
+					case "$htok" in
+						''|tcp:*) continue ;;
+						udp:*) ;;
+						*) htok="udp:$htok" ;;
+					esac
+					case ",$hp," in
+						*,"$htok",*) continue ;;
+					esac
+					if [ "$hcnt" -lt 16 ]; then
+						hp="${hp},${htok}"
+						hcnt=$((hcnt + 1))
 					fi
-					npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=none acl_mode=blacklist acl_macs=none' \
-						"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "$npu_fake6" "$fb_ports")"
-				fi
+				done
+				IFS="$IFS_OLD"
+				eff_npu_ports="$hp"
 			fi
-			if [ -n "$npu_cmd" ]; then
-				if npu_tun_write "$npu_cmd"; then
-					log_msg "NPU direct-TUN offload armed on $CFG_TUN_DEV (mode=$eff_mode acl=$npu_acl_mode)"
-				elif [ "$ACL_EFF_LAN_MODE" = "disabled" ] || { [ "$ACL_EFF_LAN_MODE" = "blacklist" ] && [ -z "$npu_macs" ]; }; then
-					local legacy_cmd
-					legacy_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=%s' \
-						"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "$npu_fake6" \
-						"${eff_npu_ports:-none}" "${npu_ips:-none}")"
-					if [ "${#legacy_cmd}" -le 500 ] && npu_tun_write "$legacy_cmd"; then
-						log_msg "NPU direct-TUN offload armed on $CFG_TUN_DEV (mode=$eff_mode legacy-sysfs)"
-					else
-						log_msg "warn: failed to arm NPU direct-TUN offload on $CFG_TUN_DEV"
-					fi
-				else
+			local lan_arg="" npu_cmd=""
+			case "$primary_lan" in
+				''|*[!A-Za-z0-9._-]*) ;;
+				*) [ "${#primary_lan}" -lt 16 ] && lan_arg=" lan=$primary_lan" ;;
+			esac
+			if [ "$npu_acl_unsupported" = "1" ]; then
+				npu_tun_write "enable=0 bypass_ports=none bypass_ips=none acl_mode=blacklist acl_macs=none" || \
 					npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
-					log_msg "warn: kernel npu_tun rejected acl_mode/acl_macs; disabling NPU direct-TUN offload to preserve LAN ACL ($ACL_EFF_LAN_MODE)"
+				log_msg "warn: NPU direct-TUN offload disabled for LAN ACL ($ACL_EFF_LAN_MODE, reason=$npu_acl_reason); falling back to nftables"
+			else
+				local npu_fake6=""
+				npu_fake6="$(clamp_fakeip6_for_npu "${CFG_FAKE6:-fc00::/18}")"
+				npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=%s acl_mode=%s acl_macs=%s' \
+					"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "$npu_fake6" \
+					"${eff_npu_ports:-none}" "${npu_ips:-none}" "$npu_acl_mode" "${npu_macs:-none}")"
+				if [ "${#npu_cmd}" -gt 980 ]; then
+					if [ "$ACL_EFF_LAN_MODE" != "disabled" ]; then
+						npu_tun_write "enable=0 bypass_ports=none bypass_ips=none acl_mode=blacklist acl_macs=none" || \
+							npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
+						log_msg "warn: NPU direct-TUN offload disabled because ACL command exceeds 980 bytes; falling back to nftables"
+						npu_cmd=""
+					else
+						local fb_ports="none"
+						if [ "$eff_mode" = "hybrid" ] && [ "$CFG_BYPASS_QUIC" = "1" ]; then
+							fb_ports="tcp:1-65535,udp:443"
+						elif [ "$eff_mode" = "hybrid" ]; then
+							fb_ports="tcp:1-65535"
+						elif [ "$CFG_BYPASS_QUIC" = "1" ]; then
+							fb_ports="udp:443"
+						fi
+						npu_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=none acl_mode=blacklist acl_macs=none' \
+							"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "$npu_fake6" "$fb_ports")"
+					fi
+				fi
+				if [ -n "$npu_cmd" ]; then
+					if npu_tun_write "$npu_cmd"; then
+						log_msg "NPU direct-TUN offload armed on $CFG_TUN_DEV (mode=$eff_mode acl=$npu_acl_mode)"
+					elif [ "$ACL_EFF_LAN_MODE" = "disabled" ] || { [ "$ACL_EFF_LAN_MODE" = "blacklist" ] && [ -z "$npu_macs" ]; }; then
+						local legacy_cmd
+						legacy_cmd="$(printf 'enable=1 auto=1 route=1 dev=%s%s fakeip4=%s fakeip6=%s bypass_ports=%s bypass_ips=%s' \
+							"$CFG_TUN_DEV" "$lan_arg" "${CFG_FAKE4:-198.18.0.0/15}" "$npu_fake6" \
+							"${eff_npu_ports:-none}" "${npu_ips:-none}")"
+						if [ "${#legacy_cmd}" -le 500 ] && npu_tun_write "$legacy_cmd"; then
+							log_msg "NPU direct-TUN offload armed on $CFG_TUN_DEV (mode=$eff_mode legacy-sysfs)"
+						else
+							log_msg "warn: failed to arm NPU direct-TUN offload on $CFG_TUN_DEV"
+						fi
+					else
+						npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
+						log_msg "warn: kernel npu_tun rejected acl_mode/acl_macs; disabling NPU direct-TUN offload to preserve LAN ACL ($ACL_EFF_LAN_MODE)"
+					fi
 				fi
 			fi
 		fi
 	else
-		npu_tun_write "enable=0 bypass_ports=none bypass_ips=none acl_mode=blacklist acl_macs=none" || \
+		( [ -x "$MEM_TOOL" ] && "$MEM_TOOL" tun-disable >/dev/null 2>&1 ) || \
+			npu_tun_write "enable=0 bypass_ports=none bypass_ips=none acl_mode=blacklist acl_macs=none" || \
 			npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
 	fi
 
@@ -3488,7 +3582,8 @@ build_and_apply_firewall() {
 
 teardown_dataplane_runtime() {
 	load_uci_cfg
-	npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
+	( [ -x "$MEM_TOOL" ] && "$MEM_TOOL" tun-disable >/dev/null 2>&1 ) || \
+		npu_tun_write "enable=0 bypass_ports=none bypass_ips=none" || true
 	with_fw4_lock teardown_fw4_rules || remove_fw4_include_files
 	nft delete table inet prism 2>/dev/null || true
 
@@ -5408,6 +5503,10 @@ cmd_diag() {
 		"$(uci -q get firewall.prism.fw4_compatible 2>/dev/null || echo '-')"
 	printf '\n--- NPU TUN Status ---\n'
 	npu_tun_read || echo '(unavailable)'
+	if [ -x "$MEM_TOOL" ]; then
+		printf 'tun-v2 (0x0e): '
+		"$MEM_TOOL" tun-stat 2>/dev/null || echo '(unavailable)'
+	fi
 	printf '\n--- Runtime Directory (%s) ---\n' "$RUNTIME_DIR"
 	ls -la "$RUNTIME_DIR" 2>&1 || true
 	printf '\n--- Persistent Geodata (%s/geodata) ---\n' "$CFG_STORAGE"

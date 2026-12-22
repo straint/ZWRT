@@ -316,7 +316,7 @@ routing, and indirect flowtable / WAN vport ownership.
  			} else if (!eth->multi_port_mode && !has_pon_slave &&
  				   !(svi_vid > 0 && !vf_bridge) &&
  				   (!vf_bridge || lan_vid > 0)) {
-@@ -2182,10 +2186,25 @@
+@@ -2183,10 +2187,25 @@
  		return dev_err_probe(dev, ret,
  				     "failed to populate LAN child devices\n");
  

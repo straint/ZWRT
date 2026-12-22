@@ -35,7 +35,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
   *   - Zone E2 (PC 10800..12207, 1,408 slots): Accel >= 8192 extension pool
   *     (zfp-sqm/acl/wifi/wmm/woe-punt @ 10800..10895, zfp-woe-mtk/qca high
   *      overlay @ 10896..11099, zfp-l2b-wifi/epon-eg/x2g5-in/usb/x2g5-stub/
-@@ -153,6 +154,8 @@
+@@ -153,12 +154,19 @@
  #define ZFP_TNL_RSS_BODY_WORDS			116U
  #define ZFP_FTTR_TX_PC				11316U
  #define ZFP_FTTR_TX_WORDS			12U
@@ -44,7 +44,18 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #define ZFP_TUN_PC				11800U
  #define ZFP_TUN_WORDS				56U
  #define ZFP_FRAG_PC				11856U
-@@ -218,6 +221,8 @@
+ #define ZFP_FRAG_WORDS				12U
+ #define ZFP_TUN_CLASS_PC			11868U
+ #define ZFP_TUN_CLASS_WORDS			12U
++#define ZFP_TUN_DPORT_PC			11960U
++#define ZFP_TUN_DPORT_WORDS			32U
++#define ZX279133_SDT_TUN_PORT_ERAM		0x4eU
++#define ZX279133_TUN_PORT_ERAM_WORDS		4096U
++#define ZX279133_TUN_PORT_ERAM_BLOCKS		1024U
+ #define ZX279133_MAX_L2_PON_BRIDGES		4U
+ 
+ /* Backwards-compatible aliases to ZFP_* semantic accelerator identifiers */
+@@ -218,6 +226,8 @@
  #define ZX279133_PPU_SG351_EXT_END_PC		ZFP_ONU_EXT_END_PC
  #define ZX279133_PPU_SQM_D07_PC			ZFP_SQM_PC
  #define ZX279133_PPU_SQM_D07_WORDS		ZFP_SQM_WORDS
@@ -53,7 +64,23 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #define ZX279133_PPU_SG351_D14_V2_PC		ZFP_ACL_PC
  #define ZX279133_PPU_SG351_D14_V2_WORDS		ZFP_ACL_WORDS
  #define ZX279133_PPU_WIFI_D15A_PC		ZFP_WIFI_TX_PC
-@@ -744,6 +749,7 @@
+@@ -257,11 +267,14 @@
+ #define ZX279133_PPU_TUN_D12_WORDS		ZFP_FRAG_WORDS
+ #define ZX279133_PPU_TUN_CLASS_PC		ZFP_TUN_CLASS_PC
+ #define ZX279133_PPU_TUN_CLASS_WORDS		ZFP_TUN_CLASS_WORDS
++#define ZX279133_PPU_TUN_DPORT_PC		ZFP_TUN_DPORT_PC
++#define ZX279133_PPU_TUN_DPORT_WORDS		ZFP_TUN_DPORT_WORDS
+ #define ZX279133_PPU_META3_HASH_VALID	BIT(31)
+ #define ZX279133_PPU_META3_TUN_HINT	BIT(30)
+ #define ZX279133_PPU_META3_L3_UNFRAG	BIT(29)
+-/* BIT(27) is an independent TUN TCP classification flag (not TUN_HINT/L3_UNFRAG) */
++/* BIT(27) is TUN TCP classification; BIT(26) is SDT 0x4e destination-port allow */
+ #define ZX279133_PPU_META3_TCP_CLASS	BIT(27)
++#define ZX279133_PPU_META3_TUN_PORT_ALLOW	BIT(26)
+ #define ZX279133_PPU_META3_SQM_HINT	BIT(28)
+ #define ZX279133_PPU_META3_SQM_MASK	0x1fffU
+ #define ZX279133_TUN_BATCH_MAX		64U
+@@ -744,6 +757,7 @@
  #define ZX279133_SMMU0_RDATA		0x48024
  #define ZX279133_SMMU0_CMD_WRITE	0x8c000000
  #define ZX279133_SMMU0_CMD_READ	0x0c000000
@@ -61,7 +88,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #define ZX279133_SMMU0_CMD_MASK	GENMASK(31, 11)
  #define ZX279133_SMMU0_ADDR_MASK	GENMASK(27, 0)
  #define ZX279133_SMMU0_RAM_MASK	GENMASK(1, 0)
-@@ -756,12 +762,25 @@
+@@ -756,12 +770,25 @@
  #define ZX279133_MCODE_MAGIC		0xffffaaaa
  #define ZX279133_MCODE_INST_NUM	12288
  #define ZX279132_PPU_OEM_TAIL_START	16304U
@@ -92,7 +119,102 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #define ZX279133_MCODE_TAG_PKT_TYPE	0xbdbdbdbd
  #define ZX279133_MCODE_TAG_DUP		0xcccccccc
  #define ZX279133_MCODE_TAG_SKIP		0xdddddddd
-@@ -1246,6 +1265,10 @@
+@@ -1033,6 +1060,41 @@
+ 	u64_stats_t rx_tun_bypass_hits;
+ 	u64_stats_t rx_tun_classify_hits;
+ 	u64_stats_t rx_tun_classify_rejects;
++	u64_stats_t rx_tun_dport_bypasses;
++	u64_stats_t rx_tun_fakeip_hits;
++	u64_stats_t rx_tun_cn_acl_bypasses;
++	u64_stats_t rx_tun_direct_ht_hits;
++};
++
++#define ZX279133_DIRECT_BUCKETS		1024U
++#define ZX279133_DIRECT_WAYS		4U
++
++struct zx279133_direct_slot {
++	u32 seq;
++	u8 family;
++	u8 valid;
++	u16 pad;
++	u64 addr_hi;
++	u64 addr_lo;
++	unsigned long expires;
++};
++
++struct zx279133_direct_bucket {
++	struct zx279133_direct_slot ways[ZX279133_DIRECT_WAYS];
++};
++
++struct zx279133_tun_v2_policy {
++	refcount_t refs;
++	u32 bypass_v4_cnt;
++	u32 bypass_v6_cnt;
++	u32 lan_acl_v4_cnt;
++	u32 lan_acl_v6_cnt;
++	u16 lan_mac_cnt;
++	struct zte_npu_ip4_range *bypass_v4;
++	struct zte_npu_ip6_range *bypass_v6;
++	struct zte_npu_ip4_range *lan_acl_v4;
++	struct zte_npu_ip6_range *lan_acl_v6;
++	u8 (*lan_macs)[ETH_ALEN];
+ };
+ 
+ struct zx279133_tun_port_range {
+@@ -1049,12 +1111,17 @@
+ 
+ struct zx279133_tun_ctx {
+ 	u32 ctx_id;
+-	struct net_device *tun_dev, *lan_br_dev;
++	u32 route_fwmark;
++	struct net_device *tun_dev, *lan_br_dev, *lan_l3_dev;
+ 	struct net_device *devs[ZX279133_MAX_TUN_DEVS];
++	struct zx279133_tun_v2_policy *v2_pol;
+ 	u8 dev_count;
+ 	s8 fakeip_idx;
+ 	bool route_fib;
+ 	bool classify_tcp;
++	bool ppu_dport_armed;
++	bool dl_direct;
++	bool lan_mac_acl;
+ 	bool tcp_bypass_all;
+ 	u8 dsa_vport_mask;
+ 	u64 lan_port_mask;
+@@ -1064,6 +1131,8 @@
+ 	__be32 fakeip4_mask_be;
+ 	__be64 fakeip6_net_hi_be;
+ 	__be64 fakeip6_mask_hi_be;
++	__be64 fakeip6_net_lo_be;
++	__be64 fakeip6_mask_lo_be;
+ 	u8 lan_gw_mac[ETH_ALEN];
+ 	u8 v4_plen, v6_plen;
+ 	u16 lan_vid;
+@@ -1083,16 +1152,24 @@
+ struct zx279133_tun_cfg {
+ 	char tun_name[IFNAMSIZ];
+ 	char lan_name[IFNAMSIZ];
++	u32 route_fwmark;
+ 	__be32 fakeip4_net_be;
+ 	__be32 fakeip4_mask_be;
+ 	__be64 fakeip6_net_hi_be;
+ 	__be64 fakeip6_mask_hi_be;
++	__be64 fakeip6_net_lo_be;
++	__be64 fakeip6_mask_lo_be;
+ 	u8 v4_plen;
+ 	u8 v6_plen;
+ 	bool enabled;
+ 	bool auto_discover;
+ 	bool route_fib;
+ 	bool acl_whitelist;
++	bool lan_mac_acl;
++	bool dl_direct;
++	bool ppu_dport_override;
++	bool ppu_dport_want;
++	bool custom_port_bitmap;
+ 	u8 bypass_port_cnt;
+ 	u8 bypass_ip_cnt;
+ 	u8 bypass_mac_cnt;
+@@ -1246,6 +1323,10 @@
  	struct zx279133_lan_service lan_service;
  	bool is_zx279132;
  	bool has_pon_port;
@@ -103,7 +225,16 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	bool multi_port_mode;
  	bool has_hw_woe;
  	bool woe_ext_desc_32b;
-@@ -1322,6 +1345,10 @@
+@@ -1257,7 +1338,7 @@
+ 	bool fttr_client_isolate;
+ 	atomic64_t fttr_isolate_tx_drops;
+ 	atomic64_t fttr_isolate_rx_drops;
+-	atomic64_t fttr_zcam_fail;	/* SDT 0x0c rows not programmed */
++	atomic64_t fttr_zcam_fail;
+ 	bool fttr_stopping;
+ 	bool zfp_fttr_active;
+ 	u8 miniolt_hash_table_id;
+@@ -1322,6 +1403,10 @@
  	atomic64_t rx_sqm_port_hints;
  	bool ppu_sqm_ext_loaded;
  	bool ppu_sqm_ext_active;
@@ -114,7 +245,40 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	struct page_pool *rx_page_pool;
  	struct page_pool *lan_rx_page_pool;
  	struct xdp_rxq_info xdp_rxq[ZX279133_CPU_RX_QUEUES];
-@@ -1491,6 +1518,7 @@
+@@ -1457,9 +1542,24 @@
+ 	bool zfp_mesh_loaded;
+ 	bool ppu_tun_ext_active;
+ 	bool ppu_tun_classify_active;
++	bool ppu_tun_classify_loaded;
++	bool ppu_tun_dport_ready;
++	bool ppu_tun_dport_active;
++	bool tun_port_bitmap_valid;
++	bool tun_port_hw_valid;
++	u32 tun_port_eram_base;
++	u32 tun_port_bitmap[ZX279133_TUN_PORT_ERAM_WORDS];
++	u32 tun_port_hw_shadow[ZX279133_TUN_PORT_ERAM_WORDS];
+ 	u64 ppu_tun_d04_prog[ZX279133_PPU_TUN_D04_WORDS];
+ 	atomic64_t rx_esp_hash_packets;
+ 	struct zx279133_tun_cfg tun_cfg;
++	struct zx279133_tun_v2_policy *tun_v2_pol;
++	struct zx279133_direct_bucket *tun_direct_ht;
++	spinlock_t tun_direct_lock;
++	atomic_t tun_direct_entries;
++	struct net_device *tun_dl_rx_dev;
++	atomic64_t tx_tun_dl_direct_pkts;
++	atomic64_t tx_tun_dl_sqm_punts;
+ 	struct zx279133_tun_ctx __rcu *tun_ctx;
+ 	u32 tun_ctx_seq;
+ 	struct notifier_block tun_netdev_nb;
+@@ -1478,6 +1578,7 @@
+ 		const struct zx279133_tun_ctx *ctx;
+ 		struct net_device *dev;
+ 		int genid;
++		u32 fwmark;
+ 		bool valid;
+ 	} tun_v6_rt_cache[2][16];
+ 	u32 rx_hash_loads;
+@@ -1491,6 +1592,7 @@
  	bool epon_1g_cap_applied;
  	bool serdes_powered;
  	bool serdes_rearm_needed;
@@ -122,7 +286,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	bool np_reset_prepared;
  	bool greg_prepared;
  	bool dma_prepared;
-@@ -1508,6 +1536,8 @@
+@@ -1508,6 +1610,8 @@
  	bool se_age_done;
  	bool ppu_mcode_prepared;
  	bool ppu_prolog_active;
@@ -131,7 +295,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	bool ppu_usb_d22_loaded;
  	u32 ppu_firmware_crc32;
  	bool vid_key_active;
-@@ -1630,8 +1660,22 @@
+@@ -1630,8 +1734,22 @@
  static inline u32 zx279133_eram_post_qmg_block(const struct zx279133_eth *eth,
  					       u32 blk133)
  {
@@ -156,7 +320,47 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  
  static inline u8 zx279133_pon_hw_port(const struct zx279133_eth *eth)
-@@ -1833,6 +1877,7 @@
+@@ -1823,16 +1941,47 @@
+ 				    const struct sk_buff *skb);
+ int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth);
+ bool zx279133_np_tun_classify_enabled(const struct zx279133_eth *eth);
++bool zx279133_np_tun_dport_enabled(const struct zx279133_eth *eth);
++void zx279133_tun_build_port_bitmap(u32 *words4096,
++				    const struct zx279133_tun_port_range *ranges,
++				    u8 cnt);
++int zx279133_tun_port_eram_write(struct zx279133_eth *eth,
++				 const u32 *words4096);
++
++static inline bool zx279133_tun_dport_bitmap_test(const struct zx279133_eth *eth,
++						  bool is_udp, u16 dport)
++{
++	u32 idx = (is_udp ? 2048U : 0U) + ((u32)dport >> 5);
++
++	return !!(READ_ONCE(eth->tun_port_bitmap[idx]) & BIT(dport & 31U));
++}
+ int zx279133_tun_apply_cmd(struct zx279133_eth *eth, const char *buf,
+ 			   size_t count);
+ int zx279133_tun_apply_cmd_rtnl(struct zx279133_eth *eth, const char *buf,
+ 				size_t count,
+ 				struct zx279133_tun_ctx **sync_old_out);
++void zx279133_tun_ctx_free(struct zx279133_tun_ctx *ctx);
++bool zx279133_direct_cache_lookup(const struct zx279133_eth *eth,
++				  u8 family, u64 addr_hi, u64 addr_lo);
++bool zx279133_eth_host_dl_limited(const struct zx279133_eth *eth,
++				  const u8 *mac);
++struct zte_npu_tun_v2_req;
++int zx279133_tun_v2_apply_rtnl(struct zx279133_eth *eth,
++			       const struct zte_npu_tun_v2_req *req,
++			       struct zx279133_tun_ctx **sync_old_out);
++int zx279133_tun_v2_update_ports(struct zx279133_eth *eth,
++				 const struct zte_npu_tun_v2_req *req);
++int zx279133_tun_v2_direct_batch(struct zx279133_eth *eth,
++				 const struct zte_npu_tun_v2_req *req);
++void zx279133_tun_v2_direct_flush(struct zx279133_eth *eth);
++void zx279133_tun_v2_fill_stats(struct zx279133_eth *eth,
++				struct zte_npu_tun_v2_req *req);
+ void zx279133_tun_schedule_refresh(struct zx279133_eth *eth);
+ int zx279133_ppu_sqm_hooks_set(struct zx279133_eth *eth, bool arm);
  int zx279133_np_sqm_runtime_sync(struct zx279133_eth *eth, bool enabled);
  int zx279133_sqm_global_sync(bool enabled);
  void zx279133_flow_offload_sqm_sync(struct zx279133_eth *eth, bool enabled);
@@ -164,7 +368,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  void zx279133_flow_offload_resync(struct zx279133_eth *eth);
  void zx279133_route_set(struct zx279133_eth *eth, bool enabled);
  int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth);
-@@ -1883,6 +1928,8 @@
+@@ -1883,6 +2032,8 @@
  			     u64 *packets, u64 *bytes);
  int zx279133_fast_age_read_clear(struct zx279133_eth *eth, u32 age,
  				 bool *used);
@@ -175,7 +379,25 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  int zx279133_flow_offload_reset(struct zx279133_eth *eth);
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -246,18 +246,28 @@
+@@ -43,10 +43,17 @@
+ #include <linux/unaligned.h>
+ #include <linux/workqueue.h>
+ 
++#include <linux/uaccess.h>
++#include <linux/vmalloc.h>
++#include <net/arp.h>
+ #include <net/dsa.h>
+ #include <net/dsa_zx279133_rtl8372n.h>
++#include <net/ip.h>
++#include <net/ndisc.h>
++#include <net/neighbour.h>
+ #include <net/page_pool/helpers.h>
+ #include <net/rtnetlink.h>
++#include <uapi/linux/zte_npu_ctl.h>
+ 
+ #include "zx279133.h"
+ 
+@@ -246,18 +253,28 @@
  		eth->serdes_powered = false;
  	}
  
@@ -210,7 +432,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	eth->hardware_prepared = true;
  	zx279133_wifi_hw_reprogram_locked(eth);
  	if (eth->multi_port_mode) {
-@@ -364,6 +374,8 @@
+@@ -364,6 +381,8 @@
  			if (!zx279133_flow_offload_reset(eth) &&
  			    !zx279133_multi_sync_port_modes(eth, target))
  				zx279133_np_set_global_wan_port(eth, target);
@@ -219,7 +441,318 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		}
  		zx279133_program_spa_uc_macs(eth);
  		zx279133_tun_schedule_refresh(eth);
-@@ -1117,10 +1129,11 @@
+@@ -662,6 +681,223 @@
+ 	return 0;
+ }
+ 
++static void zx279133_tun_v2_policy_put(struct zx279133_tun_v2_policy *pol)
++{
++	if (!pol)
++		return;
++	if (!refcount_dec_and_test(&pol->refs))
++		return;
++	kvfree(pol->bypass_v4);
++	kvfree(pol->bypass_v6);
++	kvfree(pol->lan_acl_v4);
++	kvfree(pol->lan_acl_v6);
++	kvfree(pol->lan_macs);
++	kfree(pol);
++}
++
++void zx279133_tun_ctx_free(struct zx279133_tun_ctx *ctx)
++{
++	if (!ctx)
++		return;
++	zx279133_tun_v2_policy_put(ctx->v2_pol);
++	kfree(ctx);
++}
++
++static void zx279133_tun_ctx_free_rcu(struct rcu_head *rcu)
++{
++	struct zx279133_tun_ctx *ctx =
++		container_of(rcu, struct zx279133_tun_ctx, rcu);
++
++	zx279133_tun_ctx_free(ctx);
++}
++
++bool zx279133_direct_cache_lookup(const struct zx279133_eth *eth,
++				  u8 family, u64 addr_hi, u64 addr_lo)
++{
++	const struct zx279133_direct_bucket *ht;
++	const struct zx279133_direct_bucket *b;
++	unsigned long now = jiffies;
++	unsigned int w;
++	u32 h;
++
++	ht = READ_ONCE(eth->tun_direct_ht);
++	if (!ht || !atomic_read(&eth->tun_direct_entries))
++		return false;
++
++	h = hash_64(addr_hi ^ rol64(addr_lo, 19) ^ (u64)family, 10);
++	b = &ht[h];
++	for (w = 0; w < ZX279133_DIRECT_WAYS; w++) {
++		const struct zx279133_direct_slot *s = &b->ways[w];
++		unsigned long exp;
++		u64 hi, lo;
++		u32 seq;
++		u8 fam, val;
++
++		seq = READ_ONCE(s->seq);
++		if (seq & 1U)
++			continue;
++		smp_rmb();
++		val = READ_ONCE(s->valid);
++		fam = READ_ONCE(s->family);
++		hi = READ_ONCE(s->addr_hi);
++		lo = READ_ONCE(s->addr_lo);
++		exp = READ_ONCE(s->expires);
++		smp_rmb();
++		if (READ_ONCE(s->seq) != seq)
++			continue;
++		if (val && fam == family && hi == addr_hi && lo == addr_lo &&
++		    time_before(now, exp))
++			return true;
++	}
++	return false;
++}
++
++static rx_handler_result_t zx279133_tun_dl_rx_handler(struct sk_buff **pskb)
++{
++	struct sk_buff *skb = *pskb;
++	struct zx279133_eth *eth;
++	const struct zx279133_tun_ctx *ctx;
++	struct net_device *lan_dev, *out_dev;
++	struct neighbour *neigh = NULL;
++	struct ethhdr *ethh;
++	u8 dmac[ETH_ALEN];
++	__be16 eth_proto;
++	unsigned int ip_len;
++	u8 ver;
++
++	eth = rcu_dereference(skb->dev->rx_handler_data);
++	if (unlikely(!eth))
++		return RX_HANDLER_PASS;
++	ctx = rcu_dereference(eth->tun_ctx);
++	if (unlikely(!ctx || !ctx->dl_direct || ctx->tun_dev != skb->dev))
++		return RX_HANDLER_PASS;
++
++	if (READ_ONCE(eth->sqm_wan_dl_pipe_active)) {
++		atomic64_inc(&eth->tx_tun_dl_sqm_punts);
++		return RX_HANDLER_PASS;
++	}
++
++	lan_dev = ctx->lan_l3_dev;
++	if (unlikely(!lan_dev || !(lan_dev->flags & IFF_UP) ||
++		     !ctx->has_lan_gw_mac))
++		return RX_HANDLER_PASS;
++	if (unlikely(!pskb_may_pull(skb, sizeof(struct iphdr))))
++		return RX_HANDLER_PASS;
++
++	ver = skb->data[0] >> 4;
++	if (ver == 4) {
++		const struct iphdr *iph = (const struct iphdr *)skb->data;
++
++		if (unlikely(iph->ihl != 5 || iph->ttl <= 1 ||
++			     (iph->frag_off & htons(IP_MF | IP_OFFSET))))
++			return RX_HANDLER_PASS;
++		ip_len = ntohs(iph->tot_len);
++		if (unlikely(ip_len < sizeof(struct iphdr) ||
++			     ip_len > skb->len))
++			return RX_HANDLER_PASS;
++		if (!ctx->lan_mask_be ||
++		    (iph->daddr & ctx->lan_mask_be) != ctx->lan_net_be ||
++		    ipv4_is_multicast(iph->daddr) ||
++		    ipv4_is_lbcast(iph->daddr) ||
++		    iph->daddr == (ctx->lan_net_be | ~ctx->lan_mask_be))
++			return RX_HANDLER_PASS;
++		neigh = __ipv4_neigh_lookup_noref(lan_dev,
++						  (__force u32)iph->daddr);
++		eth_proto = htons(ETH_P_IP);
++	} else if (IS_ENABLED(CONFIG_IPV6) && ver == 6) {
++#if IS_ENABLED(CONFIG_IPV6)
++		const struct ipv6hdr *ip6h;
++
++		if (unlikely(!pskb_may_pull(skb, sizeof(struct ipv6hdr))))
++			return RX_HANDLER_PASS;
++		ip6h = (const struct ipv6hdr *)skb->data;
++		if (unlikely(ip6h->hop_limit <= 1 ||
++			     ipv6_addr_is_multicast(&ip6h->daddr)))
++			return RX_HANDLER_PASS;
++		ip_len = sizeof(struct ipv6hdr) + ntohs(ip6h->payload_len);
++		if (unlikely(ip_len > skb->len))
++			return RX_HANDLER_PASS;
++		neigh = __ipv6_neigh_lookup_noref(lan_dev, &ip6h->daddr);
++		eth_proto = htons(ETH_P_IPV6);
++#else
++		return RX_HANDLER_PASS;
++#endif
++	} else {
++		return RX_HANDLER_PASS;
++	}
++
++	if (!neigh || !(READ_ONCE(neigh->nud_state) & NUD_VALID))
++		return RX_HANDLER_PASS;
++	neigh_ha_snapshot(dmac, neigh, lan_dev);
++	if (unlikely(!is_valid_ether_addr(dmac)))
++		return RX_HANDLER_PASS;
++
++	if (unlikely(zx279133_eth_host_dl_limited(eth, dmac))) {
++		atomic64_inc(&eth->tx_tun_dl_sqm_punts);
++		return RX_HANDLER_PASS;
++	}
++
++	if (ctx->lan_br_dev) {
++		out_dev = br_fdb_find_port(ctx->lan_br_dev, dmac, ctx->lan_vid);
++		if (!out_dev)
++			return RX_HANDLER_PASS;
++		if (ctx->lan_vid > 0) {
++			struct bridge_vlan_info pvinfo;
++
++			if (br_vlan_get_info(out_dev, ctx->lan_vid, &pvinfo) ||
++			    !(pvinfo.flags & BRIDGE_VLAN_INFO_UNTAGGED))
++				return RX_HANDLER_PASS;
++		}
++	} else {
++		out_dev = lan_dev;
++	}
++
++	if (unlikely(!(out_dev->flags & IFF_UP) ||
++		     ip_len > READ_ONCE(out_dev->mtu)))
++		return RX_HANDLER_PASS;
++
++	if (skb_cow_head(skb, ETH_HLEN + LL_RESERVED_SPACE(out_dev)))
++		return RX_HANDLER_PASS;
++
++	skb_reset_network_header(skb);
++	if (ver == 4)
++		ip_decrease_ttl(ip_hdr(skb));
++	else
++		ipv6_hdr(skb)->hop_limit--;
++
++	ethh = skb_push(skb, ETH_HLEN);
++	skb_reset_mac_header(skb);
++	ether_addr_copy(ethh->h_dest, dmac);
++	ether_addr_copy(ethh->h_source, ctx->lan_gw_mac);
++	ethh->h_proto = eth_proto;
++	skb->protocol = eth_proto;
++	skb->pkt_type = PACKET_OUTGOING;
++	skb->dev = out_dev;
++	nf_reset_ct(skb);
++	skb_clear_tstamp(skb);
++	(void)dev_queue_xmit(skb);
++	atomic64_inc(&eth->tx_tun_dl_direct_pkts);
++	return RX_HANDLER_CONSUMED;
++}
++
++static void zx279133_tun_sync_dl_rx_handler_locked(struct zx279133_eth *eth,
++						   struct net_device *want_dev)
++{
++	ASSERT_RTNL();
++	if (eth->tun_dl_rx_dev == want_dev)
++		return;
++	if (eth->tun_dl_rx_dev) {
++		netdev_rx_handler_unregister(eth->tun_dl_rx_dev);
++		eth->tun_dl_rx_dev = NULL;
++	}
++	if (want_dev && !netdev_is_rx_handler_busy(want_dev)) {
++		if (!netdev_rx_handler_register(want_dev,
++						zx279133_tun_dl_rx_handler,
++						eth))
++			eth->tun_dl_rx_dev = want_dev;
++	}
++}
++
+ static int zx279133_tun_refresh_locked(struct zx279133_eth *eth,
+ 				       struct net_device *dying_dev,
+ 				       struct zx279133_tun_ctx **sync_free_out)
+@@ -677,7 +913,7 @@
+ 	if (sync_free_out)
+ 		*sync_free_out = NULL;
+ 
+-	if (!eth->is_zx279132 && eth->tun_cfg.enabled) {
++	if (eth->tun_cfg.enabled) {
+ 		if (eth->tun_cfg.tun_name[0]) {
+ 			d = __dev_get_by_name(&init_net, eth->tun_cfg.tun_name);
+ 			if (d && d != dying_dev && zx279133_tun_dev_usable(d)) {
+@@ -713,6 +949,13 @@
+ 		next->dev_count = dev_count;
+ 		next->fakeip_idx = fakeip_idx;
+ 		next->route_fib = eth->tun_cfg.route_fib;
++		next->route_fwmark = eth->tun_cfg.route_fwmark;
++		next->dl_direct = eth->tun_cfg.dl_direct;
++		next->lan_mac_acl = eth->tun_cfg.lan_mac_acl;
++		if (eth->tun_v2_pol) {
++			refcount_inc(&eth->tun_v2_pol->refs);
++			next->v2_pol = eth->tun_v2_pol;
++		}
+ 		for (i = 0; i < dev_count; i++)
+ 			next->devs[i] = devs[i];
+ 		next->tun_dev = devs[0];
+@@ -720,10 +963,14 @@
+ 		next->fakeip4_mask_be = eth->tun_cfg.fakeip4_mask_be;
+ 		next->fakeip6_net_hi_be = eth->tun_cfg.fakeip6_net_hi_be;
+ 		next->fakeip6_mask_hi_be = eth->tun_cfg.fakeip6_mask_hi_be;
++		next->fakeip6_net_lo_be = eth->tun_cfg.fakeip6_net_lo_be;
++		next->fakeip6_mask_lo_be = eth->tun_cfg.fakeip6_mask_lo_be;
+ 		next->v4_plen = eth->tun_cfg.v4_plen;
+ 		next->v6_plen = eth->tun_cfg.v6_plen;
+ 		next->bypass_port_cnt = eth->tun_cfg.bypass_port_cnt;
+-		next->classify_tcp = zx279133_np_tun_classify_enabled(eth);
++		next->ppu_dport_armed = zx279133_np_tun_dport_enabled(eth);
++		next->classify_tcp = next->ppu_dport_armed ||
++				     zx279133_np_tun_classify_enabled(eth);
+ 		for (i = 0; i < next->bypass_port_cnt; i++) {
+ 			const struct zx279133_tun_port_range *pr =
+ 				&eth->tun_cfg.bypass_ports[i];
+@@ -824,6 +1071,8 @@
+ 				br_dev = vlan_dev_real_dev(lan_dev);
+ 			}
+ 
++			if (lan_dev != dying_dev)
++				next->lan_l3_dev = lan_dev;
+ 			if (is_valid_ether_addr(lan_dev->dev_addr)) {
+ 				ether_addr_copy(next->lan_gw_mac,
+ 						lan_dev->dev_addr);
+@@ -1021,14 +1270,29 @@
+ 		}
+ 	}
+ 
++	if (next && !eth->tun_cfg.custom_port_bitmap) {
++		u32 *bmap = kmalloc_array(ZX279133_TUN_PORT_ERAM_WORDS,
++					  sizeof(*bmap), GFP_KERNEL);
++
++		if (bmap) {
++			zx279133_tun_build_port_bitmap(
++				bmap, eth->tun_cfg.bypass_ports,
++				eth->tun_cfg.bypass_port_cnt);
++			(void)zx279133_tun_port_eram_write(eth, bmap);
++			kfree(bmap);
++		}
++	}
++
+ 	old = rcu_replace_pointer(eth->tun_ctx, next,
+ 				  lockdep_rtnl_is_held());
++	zx279133_tun_sync_dl_rx_handler_locked(
++		eth, (next && next->dl_direct) ? next->tun_dev : NULL);
+ 	(void)zx279133_np_tun_runtime_sync(eth);
+ 	if (old) {
+ 		if (sync_free_out)
+ 			*sync_free_out = old;
+ 		else
+-			kfree_rcu(old, rcu);
++			call_rcu(&old->rcu, zx279133_tun_ctx_free_rcu);
+ 	}
+ 	return 0;
+ }
+@@ -1099,6 +1363,7 @@
+ 		if (!zx279133_tun_dev_usable(dev))
+ 			dying = dev;
+ 		break;
++	case NETDEV_PRE_TYPE_CHANGE:
+ 	case NETDEV_GOING_DOWN:
+ 	case NETDEV_DOWN:
+ 	case NETDEV_UNREGISTER:
+@@ -1117,10 +1382,11 @@
  	     event == NETDEV_GOING_DOWN || event == NETDEV_UNREGISTER))
  		zx279133_program_spa_uc_macs(eth);
  
@@ -234,6 +767,976 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		zx279133_wan_port_schedule_sync(eth);
  
  	cur = rcu_dereference_protected(eth->tun_ctx,
+@@ -1145,7 +1411,7 @@
+ 
+ 	if (sync_old) {
+ 		synchronize_rcu();
+-		kfree(sync_old);
++		zx279133_tun_ctx_free(sync_old);
+ 	}
+ 	return NOTIFY_DONE;
+ }
+@@ -1179,7 +1445,7 @@
+ 
+ 	rtnl_lock();
+ 	mutex_lock(&eth->datapath_lock);
+-	if (!eth->is_zx279132 && eth->tun_cfg.enabled)
++	if (eth->tun_cfg.enabled)
+ 		(void)zx279133_tun_refresh_locked(eth, NULL, NULL);
+ 	mutex_unlock(&eth->datapath_lock);
+ 	rtnl_unlock();
+@@ -1187,7 +1453,7 @@
+ 
+ void zx279133_tun_schedule_refresh(struct zx279133_eth *eth)
+ {
+-	if (eth && !eth->is_zx279132 && READ_ONCE(eth->tun_cfg.enabled))
++	if (eth && READ_ONCE(eth->tun_cfg.enabled))
+ 		schedule_work(&eth->tun_refresh_work);
+ }
+ EXPORT_SYMBOL_GPL(zx279133_tun_schedule_refresh);
+@@ -1204,16 +1470,21 @@
+ 	rtnl_lock();
+ 	mutex_lock(&eth->datapath_lock);
+ 	eth->tun_cfg.enabled = false;
++	zx279133_tun_sync_dl_rx_handler_locked(eth, NULL);
+ 	old = rcu_replace_pointer(eth->tun_ctx, NULL, true);
++	if (eth->tun_v2_pol) {
++		zx279133_tun_v2_policy_put(eth->tun_v2_pol);
++		eth->tun_v2_pol = NULL;
++	}
+ 	if (eth->hardware_prepared)
+ 		(void)zx279133_np_tun_runtime_sync(eth);
+ 	mutex_unlock(&eth->datapath_lock);
+ 	rtnl_unlock();
+ 
+-	if (old) {
+-		synchronize_rcu();
+-		kfree(old);
+-	}
++	synchronize_rcu();
++	zx279133_tun_ctx_free(old);
++	kvfree(eth->tun_direct_ht);
++	eth->tun_direct_ht = NULL;
+ }
+ 
+ int zx279133_tun_apply_cmd_rtnl(struct zx279133_eth *eth, const char *buf,
+@@ -1221,9 +1492,10 @@
+ 				struct zx279133_tun_ctx **sync_old_out)
+ {
+ 	struct zx279133_tun_ctx *sync_old = NULL;
+-	struct zx279133_tun_cfg next_cfg;
++	struct zx279133_tun_cfg *next_cfg;
+ 	char *text, *cursor, *tok, *argv[16];
+ 	unsigned int argc = 0, i;
++	bool dev_only_hint;
+ 	int ret = 0;
+ 
+ 	ASSERT_RTNL();
+@@ -1231,14 +1503,18 @@
+ 		*sync_old_out = NULL;
+ 	if (!eth)
+ 		return -ENODEV;
+-	if (eth->is_zx279132)
+-		return -EOPNOTSUPP;
+ 	if (!count || count > 1024 || memchr(buf, '\0', count))
+ 		return -EINVAL;
+ 
+ 	text = kmemdup_nul(buf, count, GFP_KERNEL);
+ 	if (!text)
+ 		return -ENOMEM;
++
++	next_cfg = kmalloc(sizeof(*next_cfg), GFP_KERNEL);
++	if (!next_cfg) {
++		kfree(text);
++		return -ENOMEM;
++	}
+ 
+ 	cursor = text;
+ 	while ((tok = strsep(&cursor, " \t\r\n"))) {
+@@ -1255,17 +1531,20 @@
+ 		goto out_free;
+ 	}
+ 
++	dev_only_hint = (argc == 1 && !strncmp(argv[0], "dev=", 4));
+ 	mutex_lock(&eth->datapath_lock);
+-	next_cfg = eth->tun_cfg;
++	*next_cfg = eth->tun_cfg;
++	if (!(dev_only_hint && eth->tun_v2_pol))
++		next_cfg->custom_port_bitmap = false;
+ 
+ 	if (argc == 1 &&
+ 	    (!strcmp(argv[0], "off") || !strcmp(argv[0], "disable") ||
+ 	     !strcmp(argv[0], "0") || !strcmp(argv[0], "enable=0"))) {
+-		next_cfg.enabled = false;
++		next_cfg->enabled = false;
+ 	} else if (argc == 1 &&
+ 		   (!strcmp(argv[0], "on") || !strcmp(argv[0], "enable") ||
+ 		    !strcmp(argv[0], "1"))) {
+-		next_cfg.enabled = true;
++		next_cfg->enabled = true;
+ 	} else if (strchr(argv[0], '=')) {
+ 		for (i = 0; i < argc; i++) {
+ 			char *val = strchr(argv[i], '=');
+@@ -1276,60 +1555,60 @@
+ 			}
+ 			*val++ = '\0';
+ 			if (!strcmp(argv[i], "enable")) {
+-				ret = kstrtobool(val, &next_cfg.enabled);
++				ret = kstrtobool(val, &next_cfg->enabled);
+ 			} else if (!strcmp(argv[i], "auto")) {
+-				ret = kstrtobool(val, &next_cfg.auto_discover);
++				ret = kstrtobool(val, &next_cfg->auto_discover);
+ 			} else if (!strcmp(argv[i], "route")) {
+-				ret = kstrtobool(val, &next_cfg.route_fib);
++				ret = kstrtobool(val, &next_cfg->route_fib);
+ 			} else if (!strcmp(argv[i], "dev")) {
+ 				if (!strcmp(val, "auto") || !strcmp(val, "none"))
+-					next_cfg.tun_name[0] = '\0';
++					next_cfg->tun_name[0] = '\0';
+ 				else if (!dev_valid_name(val))
+ 					ret = -EINVAL;
+ 				else
+-					strscpy(next_cfg.tun_name, val, IFNAMSIZ);
++					strscpy(next_cfg->tun_name, val, IFNAMSIZ);
+ 			} else if (!strcmp(argv[i], "lan")) {
+ 				if (!dev_valid_name(val))
+ 					ret = -EINVAL;
+ 				else
+-					strscpy(next_cfg.lan_name, val, IFNAMSIZ);
++					strscpy(next_cfg->lan_name, val, IFNAMSIZ);
+ 			} else if (!strcmp(argv[i], "fakeip4")) {
+ 				ret = zx279133_parse_cidr4(
+-					val, &next_cfg.fakeip4_net_be,
+-					&next_cfg.fakeip4_mask_be,
+-					&next_cfg.v4_plen);
++					val, &next_cfg->fakeip4_net_be,
++					&next_cfg->fakeip4_mask_be,
++					&next_cfg->v4_plen);
+ 			} else if (!strcmp(argv[i], "fakeip6")) {
+ 				ret = zx279133_parse_cidr6(
+-					val, &next_cfg.fakeip6_net_hi_be,
+-					&next_cfg.fakeip6_mask_hi_be,
+-					&next_cfg.v6_plen);
++					val, &next_cfg->fakeip6_net_hi_be,
++					&next_cfg->fakeip6_mask_hi_be,
++					&next_cfg->v6_plen);
+ 			} else if (!strcmp(argv[i], "bypass_ports")) {
+ 				ret = zx279133_parse_bypass_ports(
+-					val, next_cfg.bypass_ports,
+-					&next_cfg.bypass_port_cnt);
++					val, next_cfg->bypass_ports,
++					&next_cfg->bypass_port_cnt);
+ 			} else if (!strcmp(argv[i], "bypass_ips")) {
+ 				ret = zx279133_parse_bypass_ips(
+-					val, next_cfg.bypass_ips,
+-					&next_cfg.bypass_ip_cnt);
++					val, next_cfg->bypass_ips,
++					&next_cfg->bypass_ip_cnt);
+ 			} else if (!strcmp(argv[i], "acl_macs") ||
+ 				   !strcmp(argv[i], "bypass_macs")) {
+ 				ret = zx279133_parse_bypass_macs(
+-					val, next_cfg.bypass_macs,
+-					&next_cfg.bypass_mac_cnt);
++					val, next_cfg->bypass_macs,
++					&next_cfg->bypass_mac_cnt);
+ 			} else if (!strcmp(argv[i], "acl_mode")) {
+ 				if (!strcmp(val, "blacklist") ||
+ 				    !strcmp(val, "none") ||
+ 				    !strcmp(val, "off"))
+-					next_cfg.acl_whitelist = false;
++					next_cfg->acl_whitelist = false;
+ 				else if (!strcmp(val, "whitelist"))
+-					next_cfg.acl_whitelist = true;
++					next_cfg->acl_whitelist = true;
+ 				else
+ 					ret = -EINVAL;
+ 			} else if (!strcmp(argv[i], "mode")) {
+ 				if (!strcmp(val, "fakeip"))
+-					next_cfg.route_fib = false;
++					next_cfg->route_fib = false;
+ 				else if (!strcmp(val, "all") || !strcmp(val, "auto"))
+-					next_cfg.route_fib = true;
++					next_cfg->route_fib = true;
+ 				else
+ 					ret = -EINVAL;
+ 			} else {
+@@ -1338,8 +1617,8 @@
+ 			if (ret)
+ 				goto out_unlock;
+ 		}
+-		if (next_cfg.enabled && !next_cfg.tun_name[0] &&
+-		    !next_cfg.auto_discover) {
++		if (next_cfg->enabled && !next_cfg->tun_name[0] &&
++		    !next_cfg->auto_discover) {
+ 			ret = -EINVAL;
+ 			goto out_unlock;
+ 		}
+@@ -1350,29 +1629,29 @@
+ 			ret = -EINVAL;
+ 			goto out_unlock;
+ 		}
+-		next_cfg.enabled = true;
++		next_cfg->enabled = true;
+ 		if (!strcmp(argv[idx], "auto")) {
+-			next_cfg.tun_name[0] = '\0';
+-			next_cfg.auto_discover = true;
++			next_cfg->tun_name[0] = '\0';
++			next_cfg->auto_discover = true;
+ 		} else if (dev_valid_name(argv[idx])) {
+-			strscpy(next_cfg.tun_name, argv[idx], IFNAMSIZ);
++			strscpy(next_cfg->tun_name, argv[idx], IFNAMSIZ);
+ 		} else {
+ 			ret = -EINVAL;
+ 			goto out_unlock;
+ 		}
+ 		if (argc > idx + 1U) {
+ 			ret = zx279133_parse_cidr4(argv[idx + 1U],
+-						   &next_cfg.fakeip4_net_be,
+-						   &next_cfg.fakeip4_mask_be,
+-						   &next_cfg.v4_plen);
++						   &next_cfg->fakeip4_net_be,
++						   &next_cfg->fakeip4_mask_be,
++						   &next_cfg->v4_plen);
+ 			if (ret)
+ 				goto out_unlock;
+ 		}
+ 		if (argc > idx + 2U) {
+ 			ret = zx279133_parse_cidr6(argv[idx + 2U],
+-						   &next_cfg.fakeip6_net_hi_be,
+-						   &next_cfg.fakeip6_mask_hi_be,
+-						   &next_cfg.v6_plen);
++						   &next_cfg->fakeip6_net_hi_be,
++						   &next_cfg->fakeip6_mask_hi_be,
++						   &next_cfg->v6_plen);
+ 			if (ret)
+ 				goto out_unlock;
+ 		}
+@@ -1381,22 +1660,33 @@
+ 				ret = -EINVAL;
+ 				goto out_unlock;
+ 			}
+-			strscpy(next_cfg.lan_name, argv[idx + 3U], IFNAMSIZ);
+-		}
+-	}
+-
+-	eth->tun_cfg = next_cfg;
++			strscpy(next_cfg->lan_name, argv[idx + 3U], IFNAMSIZ);
++		}
++	}
++
++	if (!(dev_only_hint && eth->tun_v2_pol)) {
++		next_cfg->route_fwmark = 0;
++		next_cfg->dl_direct = false;
++		next_cfg->ppu_dport_override = false;
++		next_cfg->lan_mac_acl = false;
++		if (eth->tun_v2_pol) {
++			zx279133_tun_v2_policy_put(eth->tun_v2_pol);
++			eth->tun_v2_pol = NULL;
++		}
++	}
++	eth->tun_cfg = *next_cfg;
+ 	ret = zx279133_tun_refresh_locked(eth, NULL,
+-					  next_cfg.enabled ? NULL : &sync_old);
++					  next_cfg->enabled ? NULL : &sync_old);
+ out_unlock:
+ 	mutex_unlock(&eth->datapath_lock);
+ out_free:
++	kfree(next_cfg);
+ 	kfree(text);
+ 	if (sync_old_out) {
+ 		*sync_old_out = sync_old;
+ 	} else if (sync_old) {
+ 		synchronize_rcu();
+-		kfree(sync_old);
++		zx279133_tun_ctx_free(sync_old);
+ 	}
+ 	return ret;
+ }
+@@ -1412,9 +1702,492 @@
+ 	rtnl_unlock();
+ 	if (sync_old) {
+ 		synchronize_rcu();
+-		kfree(sync_old);
++		zx279133_tun_ctx_free(sync_old);
+ 	}
+ 	return ret;
++}
++
++static int zx279133_copy_sorted_v4_ranges(u64 uptr, u32 cnt,
++					  struct zte_npu_ip4_range **out)
++{
++	struct zte_npu_ip4_range *arr;
++	u32 i;
++
++	*out = NULL;
++	if (!cnt)
++		return 0;
++	if (!uptr || cnt > ZTE_NPU_TUN_V2_MAX_V4_RANGES)
++		return -EINVAL;
++	arr = kvcalloc(cnt, sizeof(*arr), GFP_KERNEL);
++	if (!arr)
++		return -ENOMEM;
++	if (copy_from_user(arr, u64_to_user_ptr(uptr), cnt * sizeof(*arr))) {
++		kvfree(arr);
++		return -EFAULT;
++	}
++	for (i = 0; i < cnt; i++) {
++		if (arr[i].start_host > arr[i].end_host ||
++		    (i > 0 && arr[i - 1].end_host >= arr[i].start_host)) {
++			kvfree(arr);
++			return -EINVAL;
++		}
++	}
++	*out = arr;
++	return 0;
++}
++
++static bool zx279133_ip6_pair_gt(__be64 a_hi_be, __be64 a_lo_be,
++				 __be64 b_hi_be, __be64 b_lo_be)
++{
++	u64 ah = be64_to_cpu(a_hi_be), al = be64_to_cpu(a_lo_be);
++	u64 bh = be64_to_cpu(b_hi_be), bl = be64_to_cpu(b_lo_be);
++
++	return ah > bh || (ah == bh && al > bl);
++}
++
++static bool zx279133_ip6_pair_ge(__be64 a_hi_be, __be64 a_lo_be,
++				 __be64 b_hi_be, __be64 b_lo_be)
++{
++	u64 ah = be64_to_cpu(a_hi_be), al = be64_to_cpu(a_lo_be);
++	u64 bh = be64_to_cpu(b_hi_be), bl = be64_to_cpu(b_lo_be);
++
++	return ah > bh || (ah == bh && al >= bl);
++}
++
++static int zx279133_copy_sorted_v6_ranges(u64 uptr, u32 cnt,
++					  struct zte_npu_ip6_range **out)
++{
++	struct zte_npu_ip6_range *arr;
++	u32 i;
++
++	*out = NULL;
++	if (!cnt)
++		return 0;
++	if (!uptr || cnt > ZTE_NPU_TUN_V2_MAX_V6_RANGES)
++		return -EINVAL;
++	arr = kvcalloc(cnt, sizeof(*arr), GFP_KERNEL);
++	if (!arr)
++		return -ENOMEM;
++	if (copy_from_user(arr, u64_to_user_ptr(uptr), cnt * sizeof(*arr))) {
++		kvfree(arr);
++		return -EFAULT;
++	}
++	for (i = 0; i < cnt; i++) {
++		if (zx279133_ip6_pair_gt(arr[i].start_hi, arr[i].start_lo,
++					 arr[i].end_hi, arr[i].end_lo) ||
++		    (i > 0 && zx279133_ip6_pair_ge(arr[i - 1].end_hi,
++						   arr[i - 1].end_lo,
++						   arr[i].start_hi,
++						   arr[i].start_lo))) {
++			kvfree(arr);
++			return -EINVAL;
++		}
++	}
++	*out = arr;
++	return 0;
++}
++
++int zx279133_tun_v2_apply_rtnl(struct zx279133_eth *eth,
++			       const struct zte_npu_tun_v2_req *req,
++			       struct zx279133_tun_ctx **sync_old_out)
++{
++	struct zx279133_tun_v2_policy *pol = NULL, *old_pol;
++	struct zx279133_tun_cfg *next_cfg = NULL;
++	u32 *port_bmap = NULL;
++	char tname[IFNAMSIZ] = {};
++	char lname[IFNAMSIZ] = {};
++	int ret;
++
++	ASSERT_RTNL();
++	if (sync_old_out)
++		*sync_old_out = NULL;
++	if (!eth || !req)
++		return -ENODEV;
++
++	if (req->op == ZTE_NPU_TUN_V2_OP_DISABLE ||
++	    !(req->flags & ZTE_NPU_TUN_V2_F_ENABLED)) {
++		mutex_lock(&eth->datapath_lock);
++		eth->tun_cfg.enabled = false;
++		eth->tun_cfg.dl_direct = false;
++		eth->tun_cfg.custom_port_bitmap = false;
++		if (eth->tun_v2_pol) {
++			zx279133_tun_v2_policy_put(eth->tun_v2_pol);
++			eth->tun_v2_pol = NULL;
++		}
++		ret = zx279133_tun_refresh_locked(eth, NULL, sync_old_out);
++		mutex_unlock(&eth->datapath_lock);
++		return ret;
++	}
++
++	if (req->fakeip4_plen < 1 || req->fakeip4_plen > 32 ||
++	    req->fakeip6_plen < 1 || req->fakeip6_plen > 128)
++		return -EINVAL;
++	if (req->port_bitmap_bytes &&
++	    (req->port_bitmap_bytes != ZTE_NPU_TUN_V2_PORT_BYTES ||
++	     !req->port_bitmap_ptr))
++		return -EINVAL;
++	if (req->lan_mac_count > ZTE_NPU_TUN_V2_MAX_MACS ||
++	    (req->lan_mac_count && !req->lan_macs_ptr))
++		return -EINVAL;
++
++	memcpy(tname, req->tun_name, sizeof(tname));
++	tname[IFNAMSIZ - 1] = '\0';
++	if (tname[0] && strcmp(tname, "auto") && !dev_valid_name(tname))
++		return -EINVAL;
++	memcpy(lname, req->lan_name, sizeof(lname));
++	lname[IFNAMSIZ - 1] = '\0';
++	if (lname[0] && !dev_valid_name(lname))
++		return -EINVAL;
++
++	next_cfg = kzalloc(sizeof(*next_cfg), GFP_KERNEL);
++	pol = kzalloc(sizeof(*pol), GFP_KERNEL);
++	if (!next_cfg || !pol) {
++		ret = -ENOMEM;
++		goto err_free;
++	}
++	refcount_set(&pol->refs, 1);
++
++	ret = zx279133_copy_sorted_v4_ranges(req->bypass_v4_ptr,
++					     req->bypass_v4_count,
++					     &pol->bypass_v4);
++	if (ret)
++		goto err_free;
++	pol->bypass_v4_cnt = req->bypass_v4_count;
++
++	ret = zx279133_copy_sorted_v6_ranges(req->bypass_v6_ptr,
++					     req->bypass_v6_count,
++					     &pol->bypass_v6);
++	if (ret)
++		goto err_free;
++	pol->bypass_v6_cnt = req->bypass_v6_count;
++
++	ret = zx279133_copy_sorted_v4_ranges(req->lan_acl_v4_ptr,
++					     req->lan_acl_v4_count,
++					     &pol->lan_acl_v4);
++	if (ret)
++		goto err_free;
++	pol->lan_acl_v4_cnt = req->lan_acl_v4_count;
++
++	ret = zx279133_copy_sorted_v6_ranges(req->lan_acl_v6_ptr,
++					     req->lan_acl_v6_count,
++					     &pol->lan_acl_v6);
++	if (ret)
++		goto err_free;
++	pol->lan_acl_v6_cnt = req->lan_acl_v6_count;
++
++	if (req->lan_mac_count) {
++		pol->lan_macs = kvcalloc(req->lan_mac_count, ETH_ALEN,
++					 GFP_KERNEL);
++		if (!pol->lan_macs) {
++			ret = -ENOMEM;
++			goto err_free;
++		}
++		if (copy_from_user(pol->lan_macs,
++				   u64_to_user_ptr(req->lan_macs_ptr),
++				   (size_t)req->lan_mac_count * ETH_ALEN)) {
++			ret = -EFAULT;
++			goto err_free;
++		}
++		pol->lan_mac_cnt = req->lan_mac_count;
++	}
++
++	if (req->port_bitmap_bytes) {
++		port_bmap = kmalloc(ZTE_NPU_TUN_V2_PORT_BYTES, GFP_KERNEL);
++		if (!port_bmap) {
++			ret = -ENOMEM;
++			goto err_free;
++		}
++		if (copy_from_user(port_bmap,
++				   u64_to_user_ptr(req->port_bitmap_ptr),
++				   ZTE_NPU_TUN_V2_PORT_BYTES)) {
++			ret = -EFAULT;
++			goto err_free;
++		}
++	}
++
++	next_cfg->enabled = true;
++	if (!tname[0] || !strcmp(tname, "auto")) {
++		next_cfg->tun_name[0] = '\0';
++		next_cfg->auto_discover = true;
++	} else {
++		strscpy(next_cfg->tun_name, tname, IFNAMSIZ);
++		next_cfg->auto_discover = false;
++	}
++	strscpy(next_cfg->lan_name, lname[0] ? lname : "br-lan", IFNAMSIZ);
++	next_cfg->route_fib = !!(req->flags & ZTE_NPU_TUN_V2_F_ROUTE_FIB);
++	next_cfg->route_fwmark = req->route_fwmark;
++	next_cfg->dl_direct = !!(req->flags & ZTE_NPU_TUN_V2_F_DL_DIRECT);
++	next_cfg->acl_whitelist = !!(req->flags & ZTE_NPU_TUN_V2_F_ACL_ALLOWLIST);
++	next_cfg->lan_mac_acl = !!(req->flags & ZTE_NPU_TUN_V2_F_LAN_MAC_ACL);
++	next_cfg->ppu_dport_override = true;
++	next_cfg->ppu_dport_want = !!(req->flags & ZTE_NPU_TUN_V2_F_PPU_DPORT);
++	next_cfg->custom_port_bitmap = !!port_bmap;
++	next_cfg->v4_plen = req->fakeip4_plen;
++	next_cfg->fakeip4_mask_be =
++		cpu_to_be32(req->fakeip4_plen == 32 ? ~0U :
++			    (~0U << (32 - req->fakeip4_plen)));
++	next_cfg->fakeip4_net_be = req->fakeip4_net & next_cfg->fakeip4_mask_be;
++	next_cfg->v6_plen = req->fakeip6_plen;
++	if (req->fakeip6_plen <= 64) {
++		u64 m_hi = req->fakeip6_plen == 64 ? ~0ULL :
++			   (~0ULL << (64 - req->fakeip6_plen));
++
++		next_cfg->fakeip6_mask_hi_be = cpu_to_be64(m_hi);
++		next_cfg->fakeip6_mask_lo_be = 0;
++	} else {
++		u8 lo_p = req->fakeip6_plen - 64;
++		u64 m_lo = lo_p == 64 ? ~0ULL : (~0ULL << (64 - lo_p));
++
++		next_cfg->fakeip6_mask_hi_be = cpu_to_be64(~0ULL);
++		next_cfg->fakeip6_mask_lo_be = cpu_to_be64(m_lo);
++	}
++	next_cfg->fakeip6_net_hi_be =
++		req->fakeip6_hi & next_cfg->fakeip6_mask_hi_be;
++	next_cfg->fakeip6_net_lo_be =
++		req->fakeip6_lo & next_cfg->fakeip6_mask_lo_be;
++
++	mutex_lock(&eth->datapath_lock);
++	if (port_bmap) {
++		ret = zx279133_tun_port_eram_write(eth, port_bmap);
++		if (ret) {
++			mutex_unlock(&eth->datapath_lock);
++			goto err_free;
++		}
++	}
++	old_pol = eth->tun_v2_pol;
++	eth->tun_v2_pol = pol;
++	pol = NULL;
++	eth->tun_cfg = *next_cfg;
++	ret = zx279133_tun_refresh_locked(eth, NULL, sync_old_out);
++	mutex_unlock(&eth->datapath_lock);
++
++	zx279133_tun_v2_policy_put(old_pol);
++	kfree(port_bmap);
++	kfree(next_cfg);
++	return ret;
++
++err_free:
++	kfree(port_bmap);
++	zx279133_tun_v2_policy_put(pol);
++	kfree(next_cfg);
++	return ret;
++}
++
++int zx279133_tun_v2_update_ports(struct zx279133_eth *eth,
++				 const struct zte_npu_tun_v2_req *req)
++{
++	u32 *port_bmap;
++	int ret;
++
++	if (!eth || !req ||
++	    req->port_bitmap_bytes != ZTE_NPU_TUN_V2_PORT_BYTES ||
++	    !req->port_bitmap_ptr)
++		return -EINVAL;
++
++	port_bmap = kmalloc(ZTE_NPU_TUN_V2_PORT_BYTES, GFP_KERNEL);
++	if (!port_bmap)
++		return -ENOMEM;
++	if (copy_from_user(port_bmap, u64_to_user_ptr(req->port_bitmap_ptr),
++			   ZTE_NPU_TUN_V2_PORT_BYTES)) {
++		kfree(port_bmap);
++		return -EFAULT;
++	}
++	mutex_lock(&eth->datapath_lock);
++	eth->tun_cfg.custom_port_bitmap = true;
++	ret = zx279133_tun_port_eram_write(eth, port_bmap);
++	mutex_unlock(&eth->datapath_lock);
++	kfree(port_bmap);
++	return ret;
++}
++
++static void zx279133_direct_cache_apply_one(struct zx279133_eth *eth,
++					    const struct zte_npu_direct_ip_item *it)
++{
++	struct zx279133_direct_bucket *ht = eth->tun_direct_ht;
++	struct zx279133_direct_bucket *b;
++	unsigned long now = jiffies;
++	unsigned long ttl_j, oldest_exp = 0;
++	unsigned int w, victim = 0;
++	bool found_free = false;
++	u64 hi = 0, lo = 0;
++	u32 h, seq;
++
++	if (!ht)
++		return;
++	if (it->family == AF_INET) {
++		lo = (u64)be32_to_cpu(get_unaligned((const __be32 *)it->addr));
++	} else if (it->family == AF_INET6) {
++		hi = be64_to_cpu(get_unaligned((const __be64 *)it->addr));
++		lo = be64_to_cpu(get_unaligned((const __be64 *)(it->addr + 8)));
++	} else {
++		return;
++	}
++
++	h = hash_64(hi ^ rol64(lo, 19) ^ (u64)it->family, 10);
++	b = &ht[h];
++	ttl_j = msecs_to_jiffies((u32)(it->ttl_sec ?: 600U) * 1000U);
++
++	for (w = 0; w < ZX279133_DIRECT_WAYS; w++) {
++		struct zx279133_direct_slot *s = &b->ways[w];
++
++		if (s->valid && s->family == it->family &&
++		    s->addr_hi == hi && s->addr_lo == lo) {
++			seq = s->seq;
++			WRITE_ONCE(s->seq, seq + 1U);
++			smp_wmb();
++			if (it->is_del) {
++				WRITE_ONCE(s->valid, 0);
++				atomic_dec_if_positive(&eth->tun_direct_entries);
++			} else {
++				WRITE_ONCE(s->expires, now + ttl_j);
++			}
++			smp_wmb();
++			WRITE_ONCE(s->seq, seq + 2U);
++			return;
++		}
++		if (!found_free) {
++			if (!s->valid || time_after_eq(now, s->expires)) {
++				victim = w;
++				found_free = true;
++			} else if (w == 0 || time_before(s->expires, oldest_exp)) {
++				victim = w;
++				oldest_exp = s->expires;
++			}
++		}
++	}
++	if (it->is_del)
++		return;
++
++	{
++		struct zx279133_direct_slot *s = &b->ways[victim];
++		bool was_valid = s->valid;
++
++		seq = s->seq;
++		WRITE_ONCE(s->seq, seq + 1U);
++		smp_wmb();
++		WRITE_ONCE(s->family, it->family);
++		WRITE_ONCE(s->addr_hi, hi);
++		WRITE_ONCE(s->addr_lo, lo);
++		WRITE_ONCE(s->expires, now + ttl_j);
++		WRITE_ONCE(s->valid, 1);
++		smp_wmb();
++		WRITE_ONCE(s->seq, seq + 2U);
++		if (!was_valid)
++			atomic_inc(&eth->tun_direct_entries);
++	}
++}
++
++int zx279133_tun_v2_direct_batch(struct zx279133_eth *eth,
++				 const struct zte_npu_tun_v2_req *req)
++{
++	struct zte_npu_direct_ip_item *items;
++	u32 cnt, i;
++
++	if (!eth || !req)
++		return -EINVAL;
++	cnt = req->direct_batch_count;
++	if (!cnt)
++		return 0;
++	if (!req->direct_batch_ptr || cnt > ZTE_NPU_TUN_V2_DIRECT_BATCH_MAX)
++		return -EINVAL;
++
++	items = kcalloc(cnt, sizeof(*items), GFP_KERNEL);
++	if (!items)
++		return -ENOMEM;
++	if (copy_from_user(items, u64_to_user_ptr(req->direct_batch_ptr),
++			   cnt * sizeof(*items))) {
++		kfree(items);
++		return -EFAULT;
++	}
++	spin_lock_bh(&eth->tun_direct_lock);
++	for (i = 0; i < cnt; i++)
++		zx279133_direct_cache_apply_one(eth, &items[i]);
++	spin_unlock_bh(&eth->tun_direct_lock);
++	kfree(items);
++	return 0;
++}
++
++void zx279133_tun_v2_direct_flush(struct zx279133_eth *eth)
++{
++	struct zx279133_direct_bucket *ht;
++	unsigned int b, w;
++
++	if (!eth)
++		return;
++	spin_lock_bh(&eth->tun_direct_lock);
++	ht = eth->tun_direct_ht;
++	if (ht) {
++		for (b = 0; b < ZX279133_DIRECT_BUCKETS; b++) {
++			for (w = 0; w < ZX279133_DIRECT_WAYS; w++) {
++				struct zx279133_direct_slot *s = &ht[b].ways[w];
++				u32 seq = s->seq;
++
++				if (!s->valid)
++					continue;
++				WRITE_ONCE(s->seq, seq + 1U);
++				smp_wmb();
++				WRITE_ONCE(s->valid, 0);
++				smp_wmb();
++				WRITE_ONCE(s->seq, seq + 2U);
++			}
++		}
++	}
++	atomic_set(&eth->tun_direct_entries, 0);
++	spin_unlock_bh(&eth->tun_direct_lock);
++}
++
++void zx279133_tun_v2_fill_stats(struct zx279133_eth *eth,
++				struct zte_npu_tun_v2_req *req)
++{
++	const struct zx279133_tun_ctx *ctx;
++	u64 fakeip = 0, route = 0, dport = 0, cn_acl = 0, dht = 0;
++	unsigned int g, start;
++	u32 sflags = 0;
++
++	for (g = 0; g < 2; g++) {
++		struct zx279133_rx_stats *st = &eth->rx_stats[g];
++		u64 fk, rt, dp, ca, dh;
++
++		do {
++			start = u64_stats_fetch_begin(&st->syncp);
++			fk = u64_stats_read(&st->rx_tun_fakeip_hits);
++			rt = u64_stats_read(&st->rx_tun_route_hits);
++			dp = u64_stats_read(&st->rx_tun_dport_bypasses);
++			ca = u64_stats_read(&st->rx_tun_cn_acl_bypasses);
++			dh = u64_stats_read(&st->rx_tun_direct_ht_hits);
++		} while (u64_stats_fetch_retry(&st->syncp, start));
++		fakeip += fk;
++		route += rt;
++		dport += dp;
++		cn_acl += ca;
++		dht += dh;
++	}
++
++	rcu_read_lock();
++	ctx = rcu_dereference(eth->tun_ctx);
++	if (ctx)
++		sflags |= ZTE_NPU_TUN_V2_S_ACTIVE;
++	if (READ_ONCE(eth->ppu_tun_ext_active))
++		sflags |= ZTE_NPU_TUN_V2_S_PPU_TUN_ARMED;
++	if (READ_ONCE(eth->ppu_tun_dport_active))
++		sflags |= ZTE_NPU_TUN_V2_S_PPU_DPORT_ARMED;
++	if (ctx && ctx->dl_direct && eth->tun_dl_rx_dev &&
++	    !READ_ONCE(eth->sqm_wan_dl_pipe_active))
++		sflags |= ZTE_NPU_TUN_V2_S_DL_DIRECT_READY;
++	if (eth->is_zx279132)
++		sflags |= ZTE_NPU_TUN_V2_S_IS_ZX279132;
++	rcu_read_unlock();
++
++	req->version = ZTE_NPU_CTL_VERSION;
++	req->status_flags = sflags;
++	req->direct_ht_entries = (u32)atomic_read(&eth->tun_direct_entries);
++	req->rx_fakeip_hits = fakeip;
++	req->rx_route_hits = route;
++	req->rx_dport_bypasses = dport;
++	req->rx_cn_acl_bypasses = cn_acl;
++	req->rx_direct_ht_hits = dht;
++	req->tx_dl_direct_pkts = (u64)atomic64_read(&eth->tx_tun_dl_direct_pkts);
++	req->tx_dl_sqm_punts = (u64)atomic64_read(&eth->tx_tun_dl_sqm_punts);
+ }
+ 
+ static ssize_t npu_esp_rss_show(struct device *dev,
+@@ -1438,15 +2211,22 @@
+ }
+ static DEVICE_ATTR_RO(npu_esp_rss);
+ 
++struct zx279133_tun_show_scratch {
++	char devs_list[ZX279133_MAX_TUN_DEVS * (IFNAMSIZ + 1)];
++	char bp_ports[192];
++	char bp_ips[256];
++	char bp_macs[320];
++	struct in6_addr v6_pref;
++};
++
+ static ssize_t npu_tun_show(struct device *dev, struct device_attribute *attr,
+ 			    char *buf)
+ {
+ 	struct zx279133_eth *eth = zx279133_eth_from_dev(dev);
+ 	u64 xmit_pkts = 0, xmit_bytes = 0, csum_valid = 0;
+ 	u64 ring_drops = 0, fallbacks = 0, route_hits = 0, bypass_hits = 0;
+-	char devs_list[ZX279133_MAX_TUN_DEVS * (IFNAMSIZ + 1)];
+-	char bp_ports[192], bp_ips[256], bp_macs[320];
+-	struct in6_addr v6_pref = {};
++	u64 dport_bypasses = 0, cn_bypasses = 0, direct_hits = 0;
++	struct zx279133_tun_show_scratch *sc;
+ 	struct zx279133_tun_ctx *ctx;
+ 	unsigned int g, start, i, off;
+ 	ssize_t len;
+@@ -1454,9 +2234,13 @@
+ 	if (!eth)
+ 		return -ENODEV;
+ 
++	sc = kzalloc(sizeof(*sc), GFP_KERNEL);
++	if (!sc)
++		return -ENOMEM;
++
+ 	for (g = 0; g < 2; g++) {
+ 		struct zx279133_rx_stats *st = &eth->rx_stats[g];
+-		u64 p, b, c, d, f, r, y;
++		u64 p, b, c, d, f, r, y, dp, cn, dh;
+ 
+ 		do {
+ 			start = u64_stats_fetch_begin(&st->syncp);
+@@ -1467,6 +2251,9 @@
+ 			f = u64_stats_read(&st->rx_tun_fallbacks);
+ 			r = u64_stats_read(&st->rx_tun_route_hits);
+ 			y = u64_stats_read(&st->rx_tun_bypass_hits);
++			dp = u64_stats_read(&st->rx_tun_dport_bypasses);
++			cn = u64_stats_read(&st->rx_tun_cn_acl_bypasses);
++			dh = u64_stats_read(&st->rx_tun_direct_ht_hits);
+ 		} while (u64_stats_fetch_retry(&st->syncp, start));
+ 		xmit_pkts += p;
+ 		xmit_bytes += b;
+@@ -1475,80 +2262,88 @@
+ 		fallbacks += f;
+ 		route_hits += r;
+ 		bypass_hits += y;
++		dport_bypasses += dp;
++		cn_bypasses += cn;
++		direct_hits += dh;
+ 	}
+ 
+ 	mutex_lock(&eth->datapath_lock);
+ 	put_unaligned(eth->tun_cfg.fakeip6_net_hi_be,
+-		      (__be64 *)&v6_pref.s6_addr[0]);
++		      (__be64 *)&sc->v6_pref.s6_addr[0]);
+ 
+ 	off = 0;
+-	for (i = 0; i < eth->tun_cfg.bypass_port_cnt && off + 24 < sizeof(bp_ports); i++) {
++	for (i = 0; i < eth->tun_cfg.bypass_port_cnt && off + 24 < sizeof(sc->bp_ports); i++) {
+ 		const struct zx279133_tun_port_range *pr = &eth->tun_cfg.bypass_ports[i];
+ 		const char *pfx = pr->proto_mask == ZX279133_TUN_PROTO_TCP ? "tcp:" :
+ 				  pr->proto_mask == ZX279133_TUN_PROTO_UDP ? "udp:" : "";
+ 
+ 		if (pr->start == pr->end)
+-			off += scnprintf(bp_ports + off, sizeof(bp_ports) - off,
++			off += scnprintf(sc->bp_ports + off, sizeof(sc->bp_ports) - off,
+ 					 "%s%s%u", i ? "," : "", pfx, pr->start);
+ 		else
+-			off += scnprintf(bp_ports + off, sizeof(bp_ports) - off,
++			off += scnprintf(sc->bp_ports + off, sizeof(sc->bp_ports) - off,
+ 					 "%s%s%u-%u", i ? "," : "", pfx,
+ 					 pr->start, pr->end);
+ 	}
+ 	if (!off)
+-		strscpy(bp_ports, "none", sizeof(bp_ports));
++		strscpy(sc->bp_ports, "none", sizeof(sc->bp_ports));
+ 
+ 	off = 0;
+-	for (i = 0; i < eth->tun_cfg.bypass_ip_cnt && off + 24 < sizeof(bp_ips); i++) {
++	for (i = 0; i < eth->tun_cfg.bypass_ip_cnt && off + 24 < sizeof(sc->bp_ips); i++) {
+ 		const struct zx279133_tun_ip4_cidr *ic = &eth->tun_cfg.bypass_ips[i];
+ 
+-		off += scnprintf(bp_ips + off, sizeof(bp_ips) - off,
++		off += scnprintf(sc->bp_ips + off, sizeof(sc->bp_ips) - off,
+ 				 "%s%pI4/%u", i ? "," : "", &ic->net_be, ic->plen);
+ 	}
+ 	if (!off)
+-		strscpy(bp_ips, "none", sizeof(bp_ips));
++		strscpy(sc->bp_ips, "none", sizeof(sc->bp_ips));
+ 
+ 	off = 0;
+-	for (i = 0; i < eth->tun_cfg.bypass_mac_cnt && off + 20 < sizeof(bp_macs); i++) {
+-		off += scnprintf(bp_macs + off, sizeof(bp_macs) - off,
++	for (i = 0; i < eth->tun_cfg.bypass_mac_cnt && off + 20 < sizeof(sc->bp_macs); i++) {
++		off += scnprintf(sc->bp_macs + off, sizeof(sc->bp_macs) - off,
+ 				 "%s%pM", i ? "," : "",
+ 				 eth->tun_cfg.bypass_macs[i]);
+ 	}
+ 	if (!off)
+-		strscpy(bp_macs, "none", sizeof(bp_macs));
++		strscpy(sc->bp_macs, "none", sizeof(sc->bp_macs));
+ 
+ 	rcu_read_lock();
+ 	ctx = rcu_dereference(eth->tun_ctx);
+ 	off = 0;
+ 	if (ctx && ctx->dev_count) {
+-		for (i = 0; i < ctx->dev_count && off + IFNAMSIZ + 2 < sizeof(devs_list); i++)
+-			off += scnprintf(devs_list + off, sizeof(devs_list) - off,
++		for (i = 0; i < ctx->dev_count && off + IFNAMSIZ + 2 < sizeof(sc->devs_list); i++)
++			off += scnprintf(sc->devs_list + off, sizeof(sc->devs_list) - off,
+ 					 "%s%s", i ? "," : "", ctx->devs[i]->name);
+ 	}
+ 	if (!off)
+-		strscpy(devs_list, "none", sizeof(devs_list));
++		strscpy(sc->devs_list, "none", sizeof(sc->devs_list));
+ 
+ 	len = sysfs_emit(
+ 		buf,
+-		"enabled=%u active=%u auto=%u route=%u ppu_armed=%u ppu_pc=%u..%u tun_dev=%s bound_dev=%s tun_devs=%s lan_dev=%s lan_gw_mac=%pM lan_net=%pI4 lan_mask=%pI4 fakeip4=%pI4/%u fakeip6=%pI6c/%u bypass_ports=%s bypass_ips=%s acl_mode=%s acl_macs=%s rx_xmit_packets=%llu rx_xmit_bytes=%llu rx_csum_valid=%llu rx_route_hits=%llu rx_bypass_hits=%llu rx_ring_drops=%llu rx_fallbacks=%llu\n",
++		"enabled=%u active=%u auto=%u route=%u ppu_armed=%u ppu_dport_armed=%u ppu_pc=%u..%u tun_dev=%s bound_dev=%s tun_devs=%s lan_dev=%s lan_gw_mac=%pM lan_net=%pI4 lan_mask=%pI4 fakeip4=%pI4/%u fakeip6=%pI6c/%u bypass_ports=%s bypass_ips=%s acl_mode=%s acl_macs=%s rx_xmit_packets=%llu rx_xmit_bytes=%llu rx_csum_valid=%llu rx_route_hits=%llu rx_bypass_hits=%llu rx_dport_bypasses=%llu rx_cn_acl_bypasses=%llu rx_direct_ht_hits=%llu tx_dl_direct_pkts=%llu tx_dl_sqm_punts=%llu rx_ring_drops=%llu rx_fallbacks=%llu\n",
+ 		eth->tun_cfg.enabled, !!ctx, eth->tun_cfg.auto_discover,
+ 		eth->tun_cfg.route_fib, READ_ONCE(eth->ppu_tun_ext_active),
++		READ_ONCE(eth->ppu_tun_dport_active),
+ 		ZFP_TUN_PC,
+ 		ZFP_TUN_PC + ZFP_TUN_WORDS - 1U,
+ 		eth->tun_cfg.tun_name[0] ? eth->tun_cfg.tun_name : "auto",
+ 		(ctx && ctx->tun_dev) ? ctx->tun_dev->name : "none",
+-		devs_list,
++		sc->devs_list,
+ 		eth->tun_cfg.lan_name[0] ? eth->tun_cfg.lan_name : "br-lan",
+ 		ctx ? ctx->lan_gw_mac : eth->ndev->dev_addr,
+ 		ctx ? &ctx->lan_net_be : &eth->tun_cfg.fakeip4_net_be,
+ 		ctx ? &ctx->lan_mask_be : &eth->tun_cfg.fakeip4_mask_be,
+ 		&eth->tun_cfg.fakeip4_net_be, eth->tun_cfg.v4_plen,
+-		&v6_pref, eth->tun_cfg.v6_plen, bp_ports, bp_ips,
+-		eth->tun_cfg.acl_whitelist ? "whitelist" : "blacklist", bp_macs,
++		&sc->v6_pref, eth->tun_cfg.v6_plen, sc->bp_ports, sc->bp_ips,
++		eth->tun_cfg.acl_whitelist ? "whitelist" : "blacklist", sc->bp_macs,
+ 		xmit_pkts, xmit_bytes, csum_valid, route_hits, bypass_hits,
++		dport_bypasses, cn_bypasses, direct_hits,
++		(u64)atomic64_read(&eth->tx_tun_dl_direct_pkts),
++		(u64)atomic64_read(&eth->tx_tun_dl_sqm_punts),
+ 		ring_drops, fallbacks);
+ 	rcu_read_unlock();
+ 	mutex_unlock(&eth->datapath_lock);
++	kfree(sc);
+ 	return len;
+ }
+ 
+@@ -1705,7 +2500,13 @@
+ 	eth->tun_cfg.v6_plen = 18;
+ 	eth->tun_cfg.enabled = false;
+ 	eth->tun_cfg.auto_discover = false;
+-	eth->tun_cfg.route_fib = !eth->is_zx279132;
++	eth->tun_cfg.route_fib = true;
++	memset(eth->tun_port_bitmap, 0xff, sizeof(eth->tun_port_bitmap));
++	eth->tun_port_bitmap_valid = true;
++	spin_lock_init(&eth->tun_direct_lock);
++	atomic_set(&eth->tun_direct_entries, 0);
++	atomic64_set(&eth->tx_tun_dl_direct_pkts, 0);
++	atomic64_set(&eth->tx_tun_dl_sqm_punts, 0);
+ 	u64_stats_init(&eth->rx_stats[0].syncp);
+ 	u64_stats_init(&eth->rx_stats[1].syncp);
+ 	spin_lock_init(&eth->rx_buffer_lock);
+@@ -2019,9 +2820,17 @@
+ 	if (ret)
+ 		return dev_err_probe(dev, ret,
+ 				     "failed to register TUN netdev notifier\n");
++	eth->tun_direct_ht = kvcalloc(ZX279133_DIRECT_BUCKETS,
++				      sizeof(*eth->tun_direct_ht), GFP_KERNEL);
++	if (!eth->tun_direct_ht) {
++		unregister_netdevice_notifier(&eth->tun_netdev_nb);
++		return -ENOMEM;
++	}
+ 	eth->tun_inetaddr_nb.notifier_call = zx279133_tun_inetaddr_event;
+ 	ret = register_inetaddr_notifier(&eth->tun_inetaddr_nb);
+ 	if (ret) {
++		kvfree(eth->tun_direct_ht);
++		eth->tun_direct_ht = NULL;
+ 		unregister_netdevice_notifier(&eth->tun_netdev_nb);
+ 		return dev_err_probe(dev, ret,
+ 				     "failed to register TUN inetaddr notifier\n");
 --- a/drivers/net/ethernet/zte/zx279133-netdev.c
 +++ b/drivers/net/ethernet/zte/zx279133-netdev.c
 @@ -13,6 +13,7 @@
@@ -279,7 +1782,31 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
 --- a/drivers/net/ethernet/zte/zx279133-np.c
 +++ b/drivers/net/ethernet/zte/zx279133-np.c
-@@ -66,10 +66,10 @@
+@@ -40,10 +40,23 @@
+ module_param(tun_classify, bool, 0444);
+ MODULE_PARM_DESC(tun_classify, "Enable guarded PPU TCP classification for full-port TUN bypass; cold load only");
+ 
++static bool tun_dport_hw = true;
++module_param(tun_dport_hw, bool, 0644);
++MODULE_PARM_DESC(tun_dport_hw, "Enable ZFP4 PPU SDT 0x4e 131072-bit destination port bitmap filter");
++
+ bool zx279133_np_tun_classify_enabled(const struct zx279133_eth *eth)
+ {
+ 	return READ_ONCE(tun_classify) &&
+ 	       READ_ONCE(eth->ppu_tun_classify_active);
++}
++
++bool zx279133_np_tun_dport_enabled(const struct zx279133_eth *eth)
++{
++	if (eth->tun_cfg.ppu_dport_override && !eth->tun_cfg.ppu_dport_want)
++		return false;
++	return READ_ONCE(tun_dport_hw) &&
++	       READ_ONCE(eth->ppu_tun_dport_ready) &&
++	       READ_ONCE(eth->tun_port_eram_base) != 0U;
+ }
+ 
+ static bool rx_hash = true;
+@@ -66,10 +79,10 @@
  MODULE_PARM_DESC(pon_sdt_wan_port,
  		 "SE ERAM SDT1 port_wan value when PON (hw_port 6) is WAN (default 0 per OEM glb_cfg_table_port_wan_set)");
  
@@ -293,7 +1820,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  /* np.ko 0x7b5b8: PPS word 0x248b8 + 0x10 * field + 2 * ME.
   * fpga_read_reg(..., 1) selects PPS and scales word addresses by four.
-@@ -527,7 +527,8 @@
+@@ -527,7 +540,8 @@
  	for (i = 0; i < ARRAY_SIZE(zx279132_ppu_entry_pcs); i++) {
  		if (zx279132_ppu_entry_pcs[i] == pc &&
  		    zx279132_ppu_entry_loaded(eth, pc))
@@ -303,7 +1830,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	}
  	return pc;
  }
-@@ -2088,8 +2089,6 @@
+@@ -2088,8 +2102,6 @@
  }
  #endif
  
@@ -312,7 +1839,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #define ZX279133_FAST_STAT_ENTRY_STRIDE	64
  #define ZX279133_SMMU0_CMD_READ64	0x08000000
  #define ZX279133_SMMU0_CMD_READ_CLEAR	0x40000000
-@@ -2097,21 +2096,27 @@
+@@ -2097,21 +2109,27 @@
  int zx279133_fast_ikey_write(struct zx279133_eth *eth, u32 index,
  			     const u32 *data)
  {
@@ -346,7 +1873,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	return zx279133_smmu0_read(eth, blk << 7, data, ZX279133_SMMU0_WORDS,
  				   ZX279133_SMMU0_CMD_READ);
  }
-@@ -2119,12 +2124,13 @@
+@@ -2119,12 +2137,13 @@
  static int zx279133_fast_stat_counter_read(struct zx279133_eth *eth,
  					   u32 index, u64 *counter)
  {
@@ -361,7 +1888,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  				  index * ZX279133_FAST_STAT_ENTRY_STRIDE,
  				  data, ARRAY_SIZE(data),
  				  ZX279133_SMMU0_CMD_READ64);
-@@ -2138,9 +2144,10 @@
+@@ -2138,9 +2157,10 @@
  int zx279133_fast_stats_read(struct zx279133_eth *eth, u16 flow_id,
  			     u64 *packets, u64 *bytes)
  {
@@ -373,7 +1900,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		return -EINVAL;
  	ret = zx279133_fast_stat_counter_read(eth, 2 * flow_id, packets);
  	if (ret)
-@@ -2152,11 +2159,13 @@
+@@ -2152,11 +2172,13 @@
  int zx279133_fast_age_read_clear(struct zx279133_eth *eth, u32 age,
  				 bool *used)
  {
@@ -388,7 +1915,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		return -EINVAL;
  	/* Preserve both vendor READ_CLEARs in one serialized clock window. */
  	mutex_lock(&eth->np_ind_lock);
-@@ -2176,6 +2185,172 @@
+@@ -2176,6 +2198,172 @@
  	zx279133_smmu0_clock_resume(eth, paused);
  	mutex_unlock(&eth->np_ind_lock);
  	return ret;
@@ -561,7 +2088,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  
  int zx279133_vlan_runtime_prepare(struct zx279133_eth *eth)
-@@ -2901,10 +3076,13 @@
+@@ -2901,10 +3089,13 @@
  	if (!no_wan && !is_pon_wan &&
  	    ((hw_port >= 1 && hw_port <= 5) ||
  	     (hw_port == 6 && eth->primary_hw_port == 6))) {
@@ -579,7 +2106,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	}
  	writel(reg, eth->base + 0x10);
  
-@@ -3002,8 +3180,17 @@
+@@ -3002,8 +3193,17 @@
  	u32 mf_entry[ZX279133_SMMU0_WORDS] = {
  		0, 0x0e014400, 0x000001f1, attr19_phys,
  	};
@@ -598,7 +2125,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	};
  	bool is_eth = (hw_port >= 1 && hw_port <= 5) ||
  		      (hw_port == 6 && eth->primary_hw_port == 6);
-@@ -3148,7 +3335,7 @@
+@@ -3148,7 +3348,7 @@
  				0, 0x0e014400, 0x000001f1, fttr_lan_attr19,
  			};
  			u32 fttr_sdt6[ZX279133_SMMU0_WORDS] = {
@@ -607,7 +2134,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			};
  
  			memcpy(fttr_tbl, zx279133_lan_proto_table, sizeof(fttr_tbl));
-@@ -3261,6 +3448,8 @@
+@@ -3261,6 +3461,8 @@
  			if (!ret)
  				ret = zx279133_direct_port_mode_write(eth, 6,
  								      true);
@@ -616,7 +2143,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		}
  		if (!ret)
  			ret = zx279133_multi_sync_port_modes(eth, target);
-@@ -3434,12 +3623,11 @@
+@@ -3434,12 +3636,11 @@
  
  int zx279133_direct_port_bringup(struct zx279133_eth *eth, u32 hw_port)
  {
@@ -630,7 +2157,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	u32 reg;
  	int ret;
  
-@@ -3830,8 +4018,8 @@
+@@ -3830,8 +4031,8 @@
  	return ret;
  }
  
@@ -641,7 +2168,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  {
  	static const u32 key_base_tab[4] = { 4, 1, 2, 4 };
  	u32 low = tf & 0xff;
-@@ -3855,9 +4043,16 @@
+@@ -3855,9 +4056,16 @@
  
  		if (!key_len || ((key_base - 1) & key_len))
  			return -EINVAL;
@@ -661,7 +2188,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		eth->se_hash_id_map[width] |= BIT(t);
  		field = (key_len / key_base) & 0xf;
  	}
-@@ -3901,6 +4096,12 @@
+@@ -3901,6 +4109,12 @@
  		return zx279133_se_parser_write(eth, t | 0x8600, &data, 1);
  
  	return 0;
@@ -674,7 +2201,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  
  static int zx279133_se_fast_multi_prepare(struct zx279133_eth *eth)
-@@ -4129,6 +4330,15 @@
+@@ -4129,6 +4343,15 @@
  
  		if (sdt_no == 0x34 && !eth->zx201_tagging)
  			continue;
@@ -690,7 +2217,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  		switch (type) {
  		case 1:
-@@ -4136,6 +4346,10 @@
+@@ -4136,6 +4359,10 @@
  			bit_len = zx279133_se_sdt_bit_len[a & 7];
  			depth = (bit_len * b + 127) >> 7;
  			base = zx279133_smmu0_eram_alloc(eth, &eram_base, depth);
@@ -701,7 +2228,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			ret = zx279133_se_sdt_eram_write(eth, sdt_no, depth,
  							 base, a);
  			if (ret)
-@@ -4192,6 +4406,10 @@
+@@ -4192,6 +4419,10 @@
  			depth = (bit_len * a + 127) >> 7;
  			base = stat_base;
  			stat_base += depth;
@@ -712,7 +2239,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			node[0] = depth << 12;
  			node[1] = (base & 0xfffff) |
  				  ((0x40 | (st_mode << 1)) << 24);
-@@ -4205,6 +4423,61 @@
+@@ -4205,6 +4436,124 @@
  		default:
  			break;
  		}
@@ -742,6 +2269,69 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
 +			 eth->fast_stat_base,
 +			 eth->fast_stat_base + eth->fast_stat_depth - 1U,
 +			 eth->fast_stat_depth);
++
++		{
++			static const u32 allow_all[ZX279133_SMMU0_WORDS] = {
++				0xffffffffU, 0xffffffffU,
++				0xffffffffU, 0xffffffffU,
++			};
++			static const u32 probe_pat[ZX279133_SMMU0_WORDS] = {
++				0xa55a0001U, 0x5aa50002U,
++				0xc33c0003U, 0x3cc30004U,
++			};
++			u32 probe_rd[ZX279133_SMMU0_WORDS] = {};
++			u32 port_depth = ZX279133_TUN_PORT_ERAM_BLOCKS;
++			u32 port_base = zx279133_smmu0_eram_alloc(
++				eth, &eram_base, port_depth);
++			unsigned int b;
++
++			if (port_base + port_depth > (9U << 12))
++				return dev_err_probe(eth->dev, -ENOSPC,
++					"%s tail SDT %#x overflow (%u+%u > %u)\n",
++					soc, ZX279133_SDT_TUN_PORT_ERAM,
++					port_base, port_depth, 9U << 12);
++			ret = zx279133_se_sdt_eram_write(
++				eth, ZX279133_SDT_TUN_PORT_ERAM,
++				port_depth, port_base, 1);
++			if (ret)
++				return dev_err_probe(eth->dev, ret,
++					"%s tail SDT %#x write failed\n",
++					soc, ZX279133_SDT_TUN_PORT_ERAM);
++			ret = zx279133_smmu0_write(
++				eth, port_base << 7, probe_pat,
++				ZX279133_SMMU0_WORDS, ZX279133_SMMU0_CMD_WRITE);
++			if (!ret)
++				ret = zx279133_smmu0_read(
++					eth, port_base << 7, probe_rd,
++					ZX279133_SMMU0_WORDS,
++					ZX279133_SMMU0_CMD_READ);
++			if (ret || memcmp(probe_rd, probe_pat, sizeof(probe_pat)))
++				return dev_err_probe(eth->dev, ret ?: -EIO,
++					"%s tail SDT %#x row0 readback mismatch\n",
++					soc, ZX279133_SDT_TUN_PORT_ERAM);
++			for (b = 0; b < port_depth; b++) {
++				const u32 *src = eth->tun_port_bitmap_valid ?
++					&eth->tun_port_bitmap[b * 4U] :
++					allow_all;
++
++				ret = zx279133_smmu0_write(
++					eth, (port_base + b) << 7, src,
++					ZX279133_SMMU0_WORDS,
++					ZX279133_SMMU0_CMD_WRITE);
++				if (ret)
++					return dev_err_probe(eth->dev, ret,
++						"%s tail SDT %#x init blk %u failed\n",
++						soc, ZX279133_SDT_TUN_PORT_ERAM, b);
++				memcpy(&eth->tun_port_hw_shadow[b * 4U], src,
++				       sizeof(u32) * ZX279133_SMMU0_WORDS);
++			}
++			WRITE_ONCE(eth->tun_port_eram_base, port_base);
++			eth->tun_port_hw_valid = true;
++			dev_info(eth->dev,
++				 "%s tail SE TUN_PORT(0x4e): blk %u..%u (%u blks, 131072-bit dport bitmap)\n",
++				 soc, port_base, port_base + port_depth - 1U,
++				 port_depth);
++		}
 +
 +		/*
 +		 * Create 3 dedicated 512-bit DDR hash SDTs on Bulks 2/3/4
@@ -774,7 +2364,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	}
  
  	ret = zx279133_se_fast_multi_prepare(eth);
-@@ -4521,7 +4794,10 @@
+@@ -4521,7 +4870,10 @@
  		query = 0x00180001c0800004ULL;
  		break;
  	case 151:
@@ -786,7 +2376,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		break;
  	case 1277:
  	case 1482:
-@@ -4787,15 +5063,32 @@
+@@ -4787,15 +5139,32 @@
  	      ZFP_RSS0_PC + ZFP_RSS0_WORDS == ZFP_RSS1_PC &&
  	      ZFP_RSS1_PC + ZFP_RSS1_WORDS == ZFP_RSS2_PC &&
  	      ZFP_RSS2_PC + ZFP_RSS2_WORDS == ZFP_ONU_V4_PREP_PC);
@@ -824,7 +2414,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static_assert(ZFP_SQM_PC == ZFP_ZONE_E2A_START &&
  	      ZFP_SQM_PC + ZFP_SQM_WORDS == ZFP_ACL_PC &&
  	      ZFP_ACL_PC + ZFP_ACL_WORDS == ZFP_WIFI_TX_PC &&
-@@ -4828,7 +5121,10 @@
+@@ -4828,15 +5197,21 @@
  	      ZFP_TNL_RSS_BODY_PC + ZFP_TNL_RSS_BODY_WORDS == ZFP_FTTR_TX_PC &&
  	      (ZFP_FTTR_TX_PC % 4U) == 0U &&
  	      (ZFP_FTTR_TX_WORDS % 4U) == 0U &&
@@ -836,7 +2426,20 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  static_assert(ZFP_ZONE_E2A_END == ZFP_ZONE_E2B_START &&
  	      ZFP_TUN_PC == ZFP_ZONE_E2B_START &&
  	      ZFP_TUN_PC + ZFP_TUN_WORDS == ZFP_FRAG_PC &&
-@@ -5557,21 +5853,118 @@
+ 	      ZFP_FRAG_PC + ZFP_FRAG_WORDS == ZX279133_PPU_TUN_CLASS_PC &&
+ 	      (ZX279133_PPU_TUN_CLASS_PC % 4U) == 0U &&
+ 	      (ZX279133_PPU_TUN_CLASS_WORDS % 4U) == 0U &&
+-	      ZX279133_PPU_TUN_CLASS_PC + ZX279133_PPU_TUN_CLASS_WORDS <=
+-	      ZFP_ZONE_E2B_END &&
++	      ZX279133_PPU_TUN_CLASS_PC + ZX279133_PPU_TUN_CLASS_WORDS <= 11880U &&
++	      ZFP_TUN_DPORT_PC == 11960U &&
++	      (ZFP_TUN_DPORT_PC % 4U) == 0U &&
++	      (ZFP_TUN_DPORT_WORDS % 4U) == 0U &&
++	      ZFP_TUN_DPORT_PC + ZFP_TUN_DPORT_WORDS <= ZFP_ZONE_E2B_END &&
+ 	      ZFP_ZONE_E2B_END == ZX279133_PPU_OEM_TAIL_START);
+ 
+ #define ZX279133_PPU_RX_HASH2_TUN_BLK_PC	8776U
+@@ -5557,21 +5932,118 @@
  	return zx279133_ppu_hash_write(eth, 840, block);
  }
  
@@ -967,7 +2570,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  };
  
  static int zx279133_ppu_sqm_ext_prepare(struct zx279133_eth *eth,
-@@ -5583,14 +5976,33 @@
+@@ -5583,14 +6055,33 @@
  	eth->ppu_sqm_ext_loaded = false;
  	WRITE_ONCE(eth->ppu_sqm_ext_active, false);
  	if (fw->size != 103456 ||
@@ -1004,7 +2607,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  					      &zx279133_sqm_ext_prog[i]);
  		if (ret)
  			return ret;
-@@ -7268,14 +7680,69 @@
+@@ -7268,14 +7759,69 @@
  	return verify[slot] == expected ? 0 : -EIO;
  }
  
@@ -1079,7 +2682,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	unsigned int i;
  	u32 gate;
  	int ret = 0;
-@@ -7293,120 +7760,146 @@
+@@ -7293,120 +7839,146 @@
  	mutex_lock(&eth->np_ind_lock);
  	gate = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
  
@@ -1317,7 +2920,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	}
  
  out_gate:
-@@ -7419,19 +7912,16 @@
+@@ -7419,19 +7991,16 @@
  	} else if (arm && ret) {
  		WRITE_ONCE(eth->ppu_sqm_ext_active, false);
  	} else if (!arm) {
@@ -1340,7 +2943,390 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  					 ret);
  		}
  	}
-@@ -8821,8 +9311,45 @@
+@@ -8499,18 +9068,144 @@
+ 	0x0000000000000000ULL, /* 11879: pad */
+ };
+ 
+-static void zx279133_ppu_tun_build_prog(u64 prog[ZX279133_PPU_TUN_D04_WORDS],
++/*
++ * zfp-tun-dport @ PC 11960..11991 (32 words = 8 blocks in Zone E2B, leaving
++ * PC 11880..11959 reserved for Ent-SEC; 100% IDLE scrub on disarm/teardown):
++ *   - Classifies TCP (META3 BIT(27) = TCP_CLASS) and extracts dynamic L4 dport
++ *     using SPR[6][7:0] (populated at ZFP_RSS2 PC 8777 for IPv4 IHL>=5 & IPv6).
++ *   - Direct-indexes SDT 0x4e (1,024 SMMU0 ERAM blocks = 4,096 x 32-bit words;
++ *     0..2047 TCP 0..65535, 2048..4095 UDP 0..65535) and extracts bit(dport&31)
++ *     via 5-stage barrel mux into META3 BIT(26) (ZX279133_PPU_META3_TUN_PORT_ALLOW).
++ *   - Non-TCP/UDP protocols (ESP/ICMP/SIT) skip SDT 0x4e with BIT(27:26)=0b00.
++ */
++static const u64 zx279133_tun_dport_prog[ZX279133_PPU_TUN_DPORT_WORDS] = {
++	0x0104340000000521ULL, /* 11960: movi r16[27:26] <- 0b00 */
++	0x050280100000053fULL, /* 11961: copy r10[31:0] <- r2[31:0] */
++	0x0700c00008000523ULL, /* 11962: ld_pkt32_l2 r3 <- L4+0 ({sport,dport}) */
++	0x0108175f175e28c0ULL, /* 11963: br r10[6] (is_tcp) ? 11964 : 11966 */
++	0x0104360002000520ULL, /* 11964: movi r16[27] <- 1 (TCP_CLASS) */
++	0x0108176017600520ULL, /* 11965: jmp 11968 */
++	0x0108176a176028a0ULL, /* 11966: br r10[5] (is_udp) ? 11968 : 11988 */
++	0x0000000000000000ULL, /* 11967: pad NOP */
++	0x0502801800000524ULL, /* 11968: copy r10[4:0] <- r3[4:0] (dport[4:0]) */
++	0x0500c0194000852aULL, /* 11969: copy r3[10:0] <- r3[15:5] (clr=1) */
++	0x0000000000000000ULL, /* 11970: RAW guard NOP */
++	0x0100d600020028a0ULL, /* 11971: if r10[5] (is_udp): movi r3[11] <- 1 */
++	0x0000000000000000ULL, /* 11972: SPR->KEY RAW guard NOP */
++	0x0540001800000523ULL, /* 11973: key_load KEY[0..3] <- r3 */
++	0x00180009c0000002ULL, /* 11974: se_dir002 SDT 0x4e -> r32[31:0] */
++	0x0500c1000000852fULL, /* 11975: copy r3[15:0] <- r32[15:0] (clr=1) */
++	0x0500c1040000a88fULL, /* 11976: if r10[4]: r3[15:0] <- r32[31:16] (clr=1) */
++	0x0000000000000000ULL, /* 11977: RAW guard NOP */
++	0x0500c01a00002867ULL, /* 11978: if r10[3]: r3[7:0] <- r3[15:8] */
++	0x0000000000000000ULL, /* 11979: RAW guard NOP */
++	0x0500c01900002843ULL, /* 11980: if r10[2]: r3[3:0] <- r3[7:4] */
++	0x0000000000000000ULL, /* 11981: RAW guard NOP */
++	0x0500c01880002821ULL, /* 11982: if r10[1]: r3[1:0] <- r3[3:2] */
++	0x0000000000000000ULL, /* 11983: RAW guard NOP */
++	0x0500c01840002800ULL, /* 11984: if r10[0]: r3[0] <- r3[1] */
++	0x050280100000053fULL, /* 11985: copy r10[31:0] <- r2[31:0] (delay slot) */
++	0x0504341800000520ULL, /* 11986: copy r16[26] <- r3[0] (PORT_ALLOW) */
++	0x0000000000000000ULL, /* 11987: RAW guard NOP */
++	0x040000800000061bULL, /* 11988: st_meta meta[0x1860] <- r16 */
++	0x0000000000000000ULL, /* 11989: store guard NOP */
++	ZX279133_PPU_PC8779_ORIG, /* 11990: replay PC 8779 -> 8813/8780 */
++	0x0000000000000000ULL, /* 11991: pad NOP */
++};
++
++enum zx279133_ppu_tun_tail_mode {
++	ZX279133_PPU_TUN_TAIL_PLAIN = 0,
++	ZX279133_PPU_TUN_TAIL_CLASS,
++	ZX279133_PPU_TUN_TAIL_DPORT,
++};
++
++void zx279133_tun_build_port_bitmap(u32 *words4096,
++				    const struct zx279133_tun_port_range *ranges,
++				    u8 cnt)
++{
++	unsigned int i, p;
++
++	memset(words4096, 0xff,
++	       sizeof(u32) * ZX279133_TUN_PORT_ERAM_WORDS);
++	for (i = 0; i < cnt; i++) {
++		const struct zx279133_tun_port_range *pr = &ranges[i];
++		u32 s = pr->start;
++		u32 e = pr->end;
++
++		if (s > e || e > 65535U)
++			continue;
++		for (p = s; p <= e; p++) {
++			u32 bit = BIT(p & 31U);
++
++			if (pr->proto_mask & ZX279133_TUN_PROTO_TCP)
++				words4096[p >> 5] &= ~bit;
++			if (pr->proto_mask & ZX279133_TUN_PROTO_UDP)
++				words4096[2048U + (p >> 5)] &= ~bit;
++		}
++	}
++}
++
++int zx279133_tun_port_eram_write(struct zx279133_eth *eth,
++				 const u32 *words4096)
++{
++	u32 port_base;
++	u32 rd[ZX279133_SMMU0_WORDS];
++	bool verify_first = true;
++	unsigned int w, b;
++	int ret;
++
++	lockdep_assert_held(&eth->datapath_lock);
++	if (!words4096)
++		return -EINVAL;
++
++	for (w = 0; w < ZX279133_TUN_PORT_ERAM_WORDS; w++)
++		WRITE_ONCE(eth->tun_port_bitmap[w], words4096[w]);
++	eth->tun_port_bitmap_valid = true;
++
++	port_base = READ_ONCE(eth->tun_port_eram_base);
++	if (!READ_ONCE(eth->hardware_prepared) || !port_base)
++		return 0;
++
++	for (b = 0; b < ZX279133_TUN_PORT_ERAM_BLOCKS; b++) {
++		const u32 *row = &eth->tun_port_bitmap[b * 4U];
++
++		if (eth->tun_port_hw_valid &&
++		    !memcmp(row, &eth->tun_port_hw_shadow[b * 4U],
++			    sizeof(u32) * ZX279133_SMMU0_WORDS))
++			continue;
++		ret = zx279133_smmu0_write(eth, (port_base + b) << 7, row,
++					   ZX279133_SMMU0_WORDS,
++					   ZX279133_SMMU0_CMD_WRITE);
++		if (ret)
++			return ret;
++		if (verify_first) {
++			ret = zx279133_smmu0_read(eth, (port_base + b) << 7,
++						  rd, ZX279133_SMMU0_WORDS,
++						  ZX279133_SMMU0_CMD_READ);
++			if (ret)
++				return ret;
++			if (memcmp(rd, row, sizeof(rd)))
++				return -EIO;
++			verify_first = false;
++		}
++		memcpy(&eth->tun_port_hw_shadow[b * 4U], row,
++		       sizeof(u32) * ZX279133_SMMU0_WORDS);
++	}
++	eth->tun_port_hw_valid = true;
++	return 0;
++}
++
++static void zx279133_ppu_tun_build_prog(u64 *prog,
+ 					u32 v4_net, u8 v4_plen,
+ 					u32 v6_net_hi32, u8 v6_plen,
+-					bool classify)
+-{
+-	u64 tmpl[ARRAY_SIZE(zx279133_tun_d04_tmpl)];
++					enum zx279133_ppu_tun_tail_mode tail)
++{
++	const u64 *tmpl = zx279133_tun_d04_tmpl;
+ 	u8 hw_v4 = clamp_t(u8, v4_plen, 1U, 15U);
+ 	u8 hw_v6 = clamp_t(u8, v6_plen, 1U, 18U);
+ 	u8 hw_v6_hi = min_t(u8, hw_v6, 16U);
+ 	unsigned int k;
+ 
+-	memcpy(tmpl, zx279133_tun_d04_tmpl, sizeof(tmpl));
+ 	memset(prog, 0, sizeof(u64) * ZX279133_PPU_TUN_D04_WORDS);
+ 	prog[0] = tmpl[0];
+ 	prog[1] = tmpl[1];
+@@ -8548,7 +9243,10 @@
+ 	prog[48] = tmpl[9];
+ 	prog[49] = tmpl[4];
+ 	prog[51] = tmpl[10];
+-	if (classify) {
++	if (tail == ZX279133_PPU_TUN_TAIL_DPORT) {
++		prog[52] = ZX279133_PPU_JMP_INSN(ZX279133_PPU_TUN_DPORT_PC,
++						 ZFP_TUN_PC + 52U);
++	} else if (tail == ZX279133_PPU_TUN_TAIL_CLASS) {
+ 		prog[52] = ZX279133_PPU_JMP_INSN(ZX279133_PPU_TUN_CLASS_PC,
+ 						 ZFP_TUN_PC + 52U);
+ 	} else {
+@@ -8556,7 +9254,6 @@
+ 		prog[53] = tmpl[12];
+ 		prog[55] = tmpl[13];
+ 	}
+-	memzero_explicit(tmpl, sizeof(tmpl));
+ }
+ 
+ static int zx279133_np_tun_sync_rss_locked(struct zx279133_eth *eth,
+@@ -8636,10 +9333,11 @@
+ 
+ int zx279133_np_tun_runtime_sync(struct zx279133_eth *eth)
+ {
+-	u64 prog[ZX279133_PPU_TUN_D04_WORDS];
++	u64 *prog = NULL;
+ 	u64 blk[4];
+ 	u32 gate;
+-	bool arm, classify;
++	enum zx279133_ppu_tun_tail_mode tail = ZX279133_PPU_TUN_TAIL_PLAIN;
++	bool arm, dport_hw, classify, was_class, was_dport;
+ 	unsigned int i;
+ 	int ret = 0;
+ 
+@@ -8647,6 +9345,8 @@
+ 	if (!eth->ppu_mcode_prepared ||
+ 	    !READ_ONCE(eth->rx_hash_ipv6_active)) {
+ 		WRITE_ONCE(eth->ppu_tun_ext_active, false);
++		WRITE_ONCE(eth->ppu_tun_classify_loaded, false);
++		WRITE_ONCE(eth->ppu_tun_dport_active, false);
+ 		memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
+ 		if (eth->tun_rss_isolated) {
+ 			eth->rx_rss_map[0] = eth->saved_rx_rss_map[0];
+@@ -8656,30 +9356,50 @@
+ 		return 0;
+ 	}
+ 
+-	classify = zx279133_np_tun_classify_enabled(eth);
++	dport_hw = zx279133_np_tun_dport_enabled(eth);
++	classify = !dport_hw && zx279133_np_tun_classify_enabled(eth);
++	if (dport_hw)
++		tail = ZX279133_PPU_TUN_TAIL_DPORT;
++	else if (classify)
++		tail = ZX279133_PPU_TUN_TAIL_CLASS;
++
+ 	arm = rcu_access_pointer(eth->tun_ctx) != NULL;
+ 	if (!arm && !READ_ONCE(eth->ppu_tun_ext_active) &&
++	    !READ_ONCE(eth->ppu_tun_dport_active) &&
++	    !READ_ONCE(eth->ppu_tun_classify_loaded) &&
+ 	    !eth->tun_rss_isolated)
+ 		return 0;
+ 
+ 	if (arm) {
++		prog = kcalloc(ZX279133_PPU_TUN_D04_WORDS, sizeof(*prog),
++			       GFP_KERNEL);
++		if (!prog)
++			return -ENOMEM;
+ 		zx279133_ppu_tun_build_prog(
+ 			prog, be32_to_cpu(eth->tun_cfg.fakeip4_net_be),
+ 			eth->tun_cfg.v4_plen,
+ 			(u32)(be64_to_cpu(eth->tun_cfg.fakeip6_net_hi_be) >> 32),
+-			eth->tun_cfg.v6_plen, classify);
++			eth->tun_cfg.v6_plen, tail);
+ 		if (READ_ONCE(eth->ppu_tun_ext_active) &&
+-		    !memcmp(prog, eth->ppu_tun_d04_prog, sizeof(prog)) &&
++		    READ_ONCE(eth->ppu_tun_dport_active) == dport_hw &&
++		    READ_ONCE(eth->ppu_tun_classify_loaded) == classify &&
++		    !memcmp(prog, eth->ppu_tun_d04_prog,
++			    sizeof(eth->ppu_tun_d04_prog)) &&
+ 		    (num_online_cpus() <= 1 || eth->tun_rss_isolated ||
+-		     !eth->rx_hash_active || eth->xsk_pool))
++		     !eth->rx_hash_active || eth->xsk_pool)) {
++			kfree(prog);
+ 			return 0;
++		}
+ 	}
+ 
+ 	mutex_lock(&eth->np_ind_lock);
+ 	gate = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
+ 
+ 	if (arm && READ_ONCE(eth->ppu_tun_ext_active) &&
+-	    !memcmp(prog, eth->ppu_tun_d04_prog, sizeof(prog))) {
++	    READ_ONCE(eth->ppu_tun_dport_active) == dport_hw &&
++	    READ_ONCE(eth->ppu_tun_classify_loaded) == classify &&
++	    !memcmp(prog, eth->ppu_tun_d04_prog,
++		    sizeof(eth->ppu_tun_d04_prog))) {
+ 		ret = zx279133_np_tun_sync_rss_locked(eth, true);
+ 		goto out_gate;
+ 	}
+@@ -8695,7 +9415,7 @@
+ 	}
+ 
+ 	/* Disarm PC 8779 and drain in-flight PPU microthreads before rewriting
+-	 * PC 11800..11855 (zfp-tun) so live packets never fetch half-written code.
++	 * Zone E2B (PC 11800..11855, 11868..11879, 11960..11991).
+ 	 */
+ 	if (blk[3] != ZX279133_PPU_PC8779_ORIG) {
+ 		blk[3] = ZX279133_PPU_PC8779_ORIG;
+@@ -8721,15 +9441,42 @@
+ 				goto out_gate;
+ 		}
+ 	}
++	was_class = READ_ONCE(eth->ppu_tun_classify_loaded);
++	was_dport = READ_ONCE(eth->ppu_tun_dport_active);
+ 	WRITE_ONCE(eth->ppu_tun_ext_active, false);
++	WRITE_ONCE(eth->ppu_tun_classify_loaded, false);
++	WRITE_ONCE(eth->ppu_tun_dport_active, false);
+ 	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
+ 
+ 	if (arm) {
+-		bool class_written = false, d04_written = false;
+-		bool hook_armed = false;
++		bool class_written = false, dport_written = false;
++		bool d04_written = false, hook_armed = false;
+ 		u64 blk8880[4];
+ 
+-		if (classify) {
++		if (was_class && !classify) {
++			ret = zx279133_ppu_scrub_idle_range(
++				eth, ZX279133_PPU_TUN_CLASS_PC,
++				ZX279133_PPU_TUN_CLASS_WORDS);
++			if (ret)
++				goto err_arm_rollback;
++		}
++		if (was_dport && !dport_hw) {
++			ret = zx279133_ppu_scrub_idle_range(
++				eth, ZX279133_PPU_TUN_DPORT_PC,
++				ZX279133_PPU_TUN_DPORT_WORDS);
++			if (ret)
++				goto err_arm_rollback;
++		}
++		if (dport_hw) {
++			dport_written = true;
++			for (i = 0; i < ARRAY_SIZE(zx279133_tun_dport_prog); i += 4) {
++				ret = zx279133_ppu_hash_write(
++					eth, ZX279133_PPU_TUN_DPORT_PC + i,
++					&zx279133_tun_dport_prog[i]);
++				if (ret)
++					goto err_arm_rollback;
++			}
++		} else if (classify) {
+ 			class_written = true;
+ 			for (i = 0; i < ARRAY_SIZE(zx279133_tun_class_prog); i += 4) {
+ 				ret = zx279133_ppu_hash_write(
+@@ -8740,7 +9487,7 @@
+ 			}
+ 		}
+ 		d04_written = true;
+-		for (i = 0; i < ARRAY_SIZE(prog); i += 4) {
++		for (i = 0; i < ZX279133_PPU_TUN_D04_WORDS; i += 4) {
+ 			ret = zx279133_ppu_hash_write(
+ 				eth, ZX279133_PPU_TUN_D04_PC + i, &prog[i]);
+ 			if (ret)
+@@ -8764,8 +9511,11 @@
+ 			if (ret)
+ 				goto err_arm_rollback;
+ 		}
+-		memcpy(eth->ppu_tun_d04_prog, prog, sizeof(prog));
++		memcpy(eth->ppu_tun_d04_prog, prog,
++		       sizeof(eth->ppu_tun_d04_prog));
+ 		WRITE_ONCE(eth->ppu_tun_ext_active, true);
++		WRITE_ONCE(eth->ppu_tun_classify_loaded, classify);
++		WRITE_ONCE(eth->ppu_tun_dport_active, dport_hw);
+ 		ret = zx279133_np_tun_sync_rss_locked(eth, true);
+ 		if (ret)
+ 			goto out_gate;
+@@ -8782,31 +9532,34 @@
+ 			(void)zx279133_ppu_scrub_idle_range(
+ 				eth, ZX279133_PPU_TUN_D04_PC,
+ 				ZX279133_PPU_TUN_D04_WORDS);
+-		if (class_written)
++		if (class_written || was_class)
+ 			(void)zx279133_ppu_scrub_idle_range(
+ 				eth, ZX279133_PPU_TUN_CLASS_PC,
+ 				ZX279133_PPU_TUN_CLASS_WORDS);
++		if (dport_written || was_dport)
++			(void)zx279133_ppu_scrub_idle_range(
++				eth, ZX279133_PPU_TUN_DPORT_PC,
++				ZX279133_PPU_TUN_DPORT_WORDS);
+ 	} else {
+-		static const u64 idle_blk[4] = {
+-			ZX279133_PPU_IDLE_INSN,
+-			ZX279133_PPU_IDLE_INSN,
+-			ZX279133_PPU_IDLE_INSN,
+-			ZX279133_PPU_IDLE_INSN,
+-		};
+-
+-		for (i = 0; i < ZX279133_PPU_TUN_D04_WORDS; i += 4) {
+-			ret = zx279133_ppu_hash_write(
+-				eth, ZX279133_PPU_TUN_D04_PC + i, idle_blk);
+-			if (ret)
+-				goto out_gate;
+-		}
+-		if (classify) {
++		ret = zx279133_ppu_scrub_idle_range(
++			eth, ZX279133_PPU_TUN_D04_PC,
++			ZX279133_PPU_TUN_D04_WORDS);
++		if (ret)
++			goto out_gate;
++		if (was_class || classify) {
+ 			ret = zx279133_ppu_scrub_idle_range(
+ 				eth, ZX279133_PPU_TUN_CLASS_PC,
+ 				ZX279133_PPU_TUN_CLASS_WORDS);
+ 			if (ret)
+ 				goto out_gate;
+ 		}
++		if (was_dport || dport_hw) {
++			ret = zx279133_ppu_scrub_idle_range(
++				eth, ZX279133_PPU_TUN_DPORT_PC,
++				ZX279133_PPU_TUN_DPORT_WORDS);
++			if (ret)
++				goto out_gate;
++		}
+ 		ret = zx279133_np_tun_sync_rss_locked(eth, false);
+ 		if (ret)
+ 			goto out_gate;
+@@ -8815,14 +9568,52 @@
+ out_gate:
+ 	zx279133_pps_agclk_put(eth, gate);
+ 	mutex_unlock(&eth->np_ind_lock);
++	kfree(prog);
+ 	return ret;
+ }
+ 
  static int zx279132_ppu_translate_mcode(struct zx279133_eth *eth,
  					u64 *img, u32 first)
  {
@@ -1388,7 +3374,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  	for (pc = 0; pc < first; pc++) {
  		u64 w = img[pc];
-@@ -8832,38 +9359,125 @@
+@@ -8832,38 +9623,125 @@
  			u64 mid = (w >> 16) & 0xffffULL;
  			u64 sdt = (mid >> 5) & 0x7fULL;
  			u64 b29 = (mid >> 4) & 1ULL;
@@ -1541,7 +3527,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		} else if ((w >> 48) == 0x0018 && (w & 0xfffULL) == 0x002ULL &&
  			   (w & BIT_ULL(25))) {
  			img[pc] = w & ~BIT_ULL(25);
-@@ -8892,87 +9506,231 @@
+@@ -8892,87 +9770,231 @@
  	}
  
  	dev_info(eth->dev,
@@ -1832,7 +3818,12 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  
  static int zx279133_ppu_usb_d22_prepare(struct zx279133_eth *eth,
-@@ -9049,6 +9807,7 @@
+@@ -9045,10 +10067,12 @@
+ 	bool version_valid = false;
+ 	bool esp_hash = false;
+ 	bool tun_classify_ok = false;
++	bool tun_dport_ok = false;
+ 	bool hash;
  	int ret;
  
  	WRITE_ONCE(eth->ppu_firmware_crc32, 0);
@@ -1840,7 +3831,37 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	eth->ppu_prolog_active = false;
  	eth->ppu_usb_d22_loaded = false;
  	WRITE_ONCE(eth->vid_key_active, false);
-@@ -9243,6 +10002,9 @@
+@@ -9064,6 +10088,9 @@
+ 	WRITE_ONCE(eth->ppu_tun_ext_active, false);
+ 	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
+ 	WRITE_ONCE(eth->ppu_tun_classify_active, false);
++	WRITE_ONCE(eth->ppu_tun_classify_loaded, false);
++	WRITE_ONCE(eth->ppu_tun_dport_ready, false);
++	WRITE_ONCE(eth->ppu_tun_dport_active, false);
+ 	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
+ 	memset(eth->ppu_l2br_d13_prog, 0, sizeof(eth->ppu_l2br_d13_prog));
+ 	WRITE_ONCE(eth->ppu_l2br_d13u_active, false);
+@@ -9117,6 +10144,19 @@
+ 				 ZX279133_PPU_TUN_CLASS_WORDS - 1U);
+ 		} else {
+ 			tun_classify_ok = true;
++		}
++	}
++	if (hash && rx_hash_ipv6) {
++		if (zx279133_ppu_check_idle_range(
++			    fw, ZX279133_PPU_TUN_DPORT_PC,
++			    ZX279133_PPU_TUN_DPORT_WORDS)) {
++			dev_warn(eth->dev,
++				 "tun_dport_hw disabled: zfp-tun-dport %u..%u is not IDLE\n",
++				 ZX279133_PPU_TUN_DPORT_PC,
++				 ZX279133_PPU_TUN_DPORT_PC +
++				 ZX279133_PPU_TUN_DPORT_WORDS - 1U);
++		} else {
++			tun_dport_ok = true;
+ 		}
+ 	}
+ 	agclk = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
+@@ -9243,6 +10283,9 @@
  			if (ret)
  				goto out_gate;
  		}
@@ -1850,7 +3871,15 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	}
  	p = fw->data + 8 * inst_num + 16;
  	end = fw->data + fw->size;
-@@ -9344,8 +10106,10 @@
+@@ -9336,6 +10379,7 @@
+ 	WRITE_ONCE(eth->rx_hash_ipv6_active, hash && rx_hash_ipv6);
+ 	WRITE_ONCE(eth->rx_hash_esp_active, hash && esp_hash);
+ 	WRITE_ONCE(eth->ppu_tun_classify_active, tun_classify_ok);
++	WRITE_ONCE(eth->ppu_tun_dport_ready, tun_dport_ok);
+ 	if (hash) {
+ 		eth->rx_hash_loads++;
+ 		dev_info(eth->dev, "guarded %s%s RX hash installed, generation=%u\n",
+@@ -9344,8 +10388,10 @@
  	}
  
  out_gate:
@@ -1862,7 +3891,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	zx279133_pps_agclk_put(eth, agclk);
  	release_firmware(fw);
  	return ret;
-@@ -9390,6 +10154,7 @@
+@@ -9390,6 +10436,7 @@
  			(void)zx279133_ppu_scrub_idle_range(
  				eth, ZFP_FTTR_TX_PC, ZFP_FTTR_TX_WORDS);
  	}
@@ -1870,6 +3899,41 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	eth->ppu_prolog_active = false;
  	eth->ppu_usb_d22_loaded = false;
  	eth->ppu_mcode_prepared = false;
+@@ -9401,7 +10448,8 @@
+ 	WRITE_ONCE(eth->wifi_woe_ppu_armed, false);
+ 	WRITE_ONCE(eth->ppu_sqm_ext_active, false);
+ 	if (READ_ONCE(eth->ppu_tun_ext_active) ||
+-	    READ_ONCE(eth->ppu_tun_classify_active)) {
++	    READ_ONCE(eth->ppu_tun_classify_loaded) ||
++	    READ_ONCE(eth->ppu_tun_dport_active)) {
+ 		u32 gate = zx279133_pps_agclk_get(eth, ZX279133_PPU_CORE_AGCLK);
+ 		u64 blk[4];
+ 
+@@ -9424,14 +10472,23 @@
+ 			(void)zx279133_ppu_scrub_idle_range(
+ 				eth, ZX279133_PPU_TUN_D04_PC,
+ 				ZX279133_PPU_TUN_D04_WORDS);
+-		if (READ_ONCE(eth->ppu_tun_classify_active))
++		if (READ_ONCE(eth->ppu_tun_classify_loaded))
+ 			(void)zx279133_ppu_scrub_idle_range(
+ 				eth, ZX279133_PPU_TUN_CLASS_PC,
+ 				ZX279133_PPU_TUN_CLASS_WORDS);
++		if (READ_ONCE(eth->ppu_tun_dport_active))
++			(void)zx279133_ppu_scrub_idle_range(
++				eth, ZX279133_PPU_TUN_DPORT_PC,
++				ZX279133_PPU_TUN_DPORT_WORDS);
+ 		zx279133_pps_agclk_put(eth, gate);
+ 	}
+ 	WRITE_ONCE(eth->ppu_tun_ext_active, false);
+ 	WRITE_ONCE(eth->ppu_tun_classify_active, false);
++	WRITE_ONCE(eth->ppu_tun_classify_loaded, false);
++	WRITE_ONCE(eth->ppu_tun_dport_ready, false);
++	WRITE_ONCE(eth->ppu_tun_dport_active, false);
++	WRITE_ONCE(eth->tun_port_eram_base, 0U);
++	eth->tun_port_hw_valid = false;
+ 	memset(eth->ppu_tun_d04_prog, 0, sizeof(eth->ppu_tun_d04_prog));
+ 	WRITE_ONCE(eth->ppu_l2br_ext_active, false);
+ 	memset(eth->ppu_l2br_d13_prog, 0, sizeof(eth->ppu_l2br_d13_prog));
 --- a/include/linux/zte_nppt_offload.h
 +++ b/include/linux/zte_nppt_offload.h
 @@ -13,15 +13,29 @@
@@ -1952,6 +4016,22 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  int zte_nppt_wanid_get(struct zte_nppt *np, bool downstream,
  		       const struct zx279133_wanid_profile *profile, u8 *id);
  void zte_nppt_wanid_put(struct zte_nppt *np, u8 id, u8 nat_users);
+@@ -201,6 +228,7 @@
+ struct zte_npu_qos_op_req;
+ struct zte_npu_wan_ports_req;
+ struct zte_npu_tun_op_req;
++struct zte_npu_tun_v2_req;
+ struct zte_npu_mesh_roam_req;
+ int zte_nppt_qos_status(struct zte_nppt *np, struct zte_npu_qos_status *st);
+ int zte_nppt_qos_telemetry(struct zte_nppt *np,
+@@ -208,6 +236,7 @@
+ int zte_nppt_qos_op(struct zte_nppt *np, const struct zte_npu_qos_op_req *req);
+ int zte_nppt_sync_wan_ports(struct zte_nppt *np, struct zte_npu_wan_ports_req *req);
+ int zte_nppt_tun_op(struct zte_nppt *np, struct zte_npu_tun_op_req *req);
++int zte_nppt_tun_v2_op(struct zte_nppt *np, struct zte_npu_tun_v2_req *req);
+ int zte_nppt_mesh_roam_flush(struct zte_nppt *np, struct zte_npu_mesh_roam_req *req);
+ bool zte_nppt_is_wifi_dev(struct zte_nppt *np, struct net_device *dev);
+ bool zte_nppt_is_vport_dev(struct zte_nppt *np, struct net_device *dev);
 --- a/drivers/net/ethernet/zte/zx279133-host.c
 +++ b/drivers/net/ethernet/zte/zx279133-host.c
 @@ -84,6 +84,9 @@
@@ -1964,7 +4044,15 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	struct notifier_block netdev_nb;
  	struct notifier_block inetaddr_nb;
  #if IS_ENABLED(CONFIG_IPV6)
-@@ -108,9 +111,10 @@
+@@ -96,6 +99,7 @@
+ 	struct delayed_work age_work;
+ 	atomic_t sync_pending;
+ 	atomic_t l2_sync_pending;
++	atomic_t dl_limited_count;
+ 	int sync_error;
+ 	int zcam_hw_error;
+ 	bool stopping;
+@@ -108,9 +112,10 @@
  	return get_unaligned_be32(mac + 2);
  }
  
@@ -1978,7 +4066,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		ZX279133_ZCAM_ADDRS + zaddr;
  }
  
-@@ -130,26 +134,40 @@
+@@ -130,26 +135,40 @@
  
  static int zx279133_hosts_zcam_alloc_key_raw(struct zx279133_host_manager *manager,
  					     const u8 *key, size_t key_len,
@@ -2028,7 +4116,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			if (test_and_set_bit(slot, manager->zcam_used))
  				continue;
  			*zblock = block;
-@@ -157,6 +175,20 @@
+@@ -157,6 +176,20 @@
  			return 0;
  		}
  	}
@@ -2049,7 +4137,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	return -ENOSPC;
  }
  
-@@ -166,7 +198,8 @@
+@@ -166,7 +199,8 @@
  {
  	return zx279133_hosts_zcam_alloc_key_raw(manager, key,
  						 ZX279133_FAST_KEY_SIZE,
@@ -2059,7 +4147,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  
  int zx279133_hosts_zcam_alloc_key(struct zx279133_host_manager *manager,
-@@ -178,7 +211,7 @@
+@@ -178,7 +212,7 @@
  	if (READ_ONCE(manager->sync_error))
  		return -EIO;
  	return zx279133_hosts_zcam_alloc_key_raw(manager, key, key_len, selector,
@@ -2068,7 +4156,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  
  int zx279133_hosts_zcam_alloc(struct zx279133_host_manager *manager,
-@@ -190,6 +223,20 @@
+@@ -190,6 +224,20 @@
  					     selector, zblock, zcell, zaddr);
  }
  
@@ -2089,7 +4177,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  int zx279133_hosts_ready(struct zx279133_host_manager *manager)
  {
  	if (atomic_read(&manager->sync_pending))
-@@ -200,15 +247,19 @@
+@@ -200,15 +248,19 @@
  void zx279133_hosts_zcam_release(struct zx279133_host_manager *manager,
  				 u8 block, u8 cell, u8 addr)
  {
@@ -2117,7 +4205,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  }
  
  static void zx279133_host_entry_build_full(u32 *w, const u8 *mac, u16 port,
-@@ -248,7 +299,7 @@
+@@ -248,7 +300,7 @@
  				       host->l2_br_mask, host->limit_slot,
  				       host->upload_limit,
  				       host->download_limit,
@@ -2126,7 +4214,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	spin_lock_bh(&manager->event_lock);
  	manager->updating = true;
  	spin_unlock_bh(&manager->event_lock);
-@@ -352,7 +403,7 @@
+@@ -352,7 +404,7 @@
  		u16 crc = zx279133_crc16(block & 1 ? 0x8005 : 0x1021,
  					 hash_input, sizeof(hash_input));
  
@@ -2135,7 +4223,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			u8 zaddr = crc >> cell;
  
  			list_for_each_entry(victim, &manager->hosts, node) {
-@@ -468,7 +519,7 @@
+@@ -468,7 +520,7 @@
  		bool stale_used = false;
  
  		(void)zte_nppt_age_read_clear(manager->np,
@@ -2144,7 +4232,34 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  					      &stale_used);
  	}
  	ret = zx279133_host_write_zcam(manager, host);
-@@ -925,7 +976,7 @@
+@@ -505,6 +557,10 @@
+ 	zx279133_hosts_zcam_release(manager, host->zblock, host->zcell, host->zaddr);
+ 	was_pinned = host->module_pinned;
+ 	spin_lock_bh(&manager->event_lock);
++	if (host->download_limit) {
++		host->download_limit = false;
++		atomic_dec(&manager->dl_limited_count);
++	}
+ 	list_del(&host->node);
+ 	hash_del(&host->mac_node);
+ 	spin_unlock_bh(&manager->event_lock);
+@@ -531,9 +587,15 @@
+ 			manager->np, host->port, host->mac);
+ 	if ((host->l2_br_mask || host->wifi_sta) &&
+ 	    !host->zombie && !READ_ONCE(manager->stopping)) {
++		bool had_dl = host->download_limit;
++
+ 		host->limit_slot = 0;
+ 		host->upload_limit = false;
++		spin_lock_bh(&manager->event_lock);
+ 		host->download_limit = false;
++		if (had_dl)
++			atomic_dec(&manager->dl_limited_count);
++		spin_unlock_bh(&manager->event_lock);
+ 		if (!zx279133_host_write_zcam(manager, host)) {
+ 			if (host->module_pinned) {
+ 				module_put(THIS_MODULE);
+@@ -925,7 +987,7 @@
  			bool stale_used = false;
  
  			(void)zte_nppt_age_read_clear(manager->np,
@@ -2153,7 +4268,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  						      &stale_used);
  		}
  		if (zx279133_host_write_zcam(manager, host)) {
-@@ -963,7 +1014,7 @@
+@@ -963,7 +1025,7 @@
  		if (host->zombie || (!host->l2_br_mask && !host->wifi_sta))
  			continue;
  		if (zte_nppt_age_read_clear(manager->np,
@@ -2162,7 +4277,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  					    &used) || !used)
  			continue;
  
-@@ -1035,16 +1086,22 @@
+@@ -1035,16 +1097,22 @@
  unsigned int zx279133_hosts_zcam_used(struct zx279133_host_manager *manager)
  {
  	static_assert(ZX279133_ZCAM_SLOTS == ZTE_NPPT_ZCAM_SLOTS);
@@ -2188,7 +4303,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	spin_lock_bh(&manager->event_lock);
  	list_for_each_entry(host, &manager->hosts, node)
  		seq_printf(s, "host %pM port %u l2_mask %#x wifi %u aged %u zcam %u/%u/%u flows %u\n",
-@@ -1576,6 +1633,11 @@
+@@ -1576,6 +1644,11 @@
  	}
  	manager->np = np;
  	manager->dev = dev;
@@ -2200,7 +4315,15 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	spin_lock_init(&manager->event_lock);
  	INIT_LIST_HEAD(&manager->hosts);
  	hash_init(manager->host_by_mac);
-@@ -1734,7 +1796,8 @@
+@@ -1584,6 +1657,7 @@
+ 	INIT_DELAYED_WORK(&manager->age_work, zx279133_hosts_age_work);
+ 	atomic_set(&manager->sync_pending, 0);
+ 	atomic_set(&manager->l2_sync_pending, 0);
++	atomic_set(&manager->dl_limited_count, 0);
+ 	manager->netdev_nb.notifier_call = zx279133_hosts_netdev_event;
+ 	manager->fdb_nb.notifier_call = zx279133_hosts_fdb_event;
+ 	manager->bridge_nb.notifier_call = zx279133_hosts_bridge_event;
+@@ -1734,15 +1808,46 @@
  	 */
  	zx279133_host_entry_build_full(words, host->mac, host->port,
  				       host->l2_br_mask, slot, upload,
@@ -2210,6 +4333,44 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	ret = zte_nppt_zcam_write(manager->np, host->zblock, host->zcell,
  				  host->zaddr, words, ARRAY_SIZE(words));
  	if (!ret) {
++		spin_lock_bh(&manager->event_lock);
++		if (host->download_limit != download) {
++			if (download)
++				atomic_inc(&manager->dl_limited_count);
++			else
++				atomic_dec(&manager->dl_limited_count);
++		}
+ 		host->limit_slot = slot;
+ 		host->upload_limit = upload;
+ 		host->download_limit = download;
++		spin_unlock_bh(&manager->event_lock);
+ 	}
+ 	return ret;
++}
++
++bool zx279133_host_has_download_limit(struct zx279133_host_manager *manager,
++				      const u8 *mac)
++{
++	struct zte_nppt_host *host;
++	bool limited = false;
++
++	if (!manager || !mac || !atomic_read(&manager->dl_limited_count))
++		return false;
++
++	spin_lock_bh(&manager->event_lock);
++	hash_for_each_possible(manager->host_by_mac, host, mac_node,
++			       zx279133_host_mac_hash(mac)) {
++		if (!host->zombie && host->users &&
++		    ether_addr_equal(host->mac, mac)) {
++			limited = host->download_limit;
++			break;
++		}
++	}
++	spin_unlock_bh(&manager->event_lock);
++	return limited;
+ }
+ 
+ void zx279133_host_watch(struct zx279133_host_manager *manager,
 --- a/drivers/net/ethernet/zte/zx279133-offload-api.c
 +++ b/drivers/net/ethernet/zte/zx279133-offload-api.c
 @@ -161,9 +161,12 @@
@@ -2380,7 +4541,126 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  
  int zte_nppt_wanid_get(struct zte_nppt *np, bool downstream,
  		       const struct zx279133_wanid_profile *profile, u8 *id)
-@@ -4378,6 +4463,40 @@
+@@ -4269,7 +4354,7 @@
+ 			mutex_unlock(&np->access);
+ 			if (sync_old) {
+ 				synchronize_rcu();
+-				kfree(sync_old);
++				zx279133_tun_ctx_free(sync_old);
+ 			}
+ 			return ret;
+ 		}
+@@ -4332,11 +4417,108 @@
+ 	mutex_unlock(&np->access);
+ 	if (sync_old) {
+ 		synchronize_rcu();
+-		kfree(sync_old);
++		zx279133_tun_ctx_free(sync_old);
+ 	}
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(zte_nppt_tun_op);
++
++static_assert(sizeof(struct zte_npu_tun_op_req) == 608U);
++static_assert(sizeof(struct zte_npu_tun_v2_req) == 216U);
++
++bool zx279133_eth_host_dl_limited(const struct zx279133_eth *eth,
++				  const u8 *mac)
++{
++	struct zte_nppt *np = eth ? READ_ONCE(eth->flow_offload) : NULL;
++
++	if (!np || !np->hosts)
++		return false;
++	return zx279133_host_has_download_limit(np->hosts, mac);
++}
++
++int zte_nppt_tun_v2_op(struct zte_nppt *np, struct zte_npu_tun_v2_req *req)
++{
++	struct zx279133_eth *eth;
++	struct zx279133_tun_ctx *sync_old = NULL;
++	int ret = 0;
++
++	if (!np || !req)
++		return -EINVAL;
++	if (req->version && req->version != ZTE_NPU_CTL_VERSION)
++		return -EINVAL;
++
++	switch (req->op) {
++	case ZTE_NPU_TUN_V2_OP_APPLY_FULL:
++	case ZTE_NPU_TUN_V2_OP_DISABLE:
++		/* Keep rtnl_lock -> np->access -> datapath_lock lock order. */
++		rtnl_lock();
++		mutex_lock(&np->access);
++		eth = np->eth;
++		if (!eth) {
++			mutex_unlock(&np->access);
++			rtnl_unlock();
++			return -ENODEV;
++		}
++		ret = zx279133_tun_v2_apply_rtnl(eth, req, &sync_old);
++		rtnl_unlock();
++		if (!ret)
++			zx279133_tun_v2_fill_stats(eth, req);
++		mutex_unlock(&np->access);
++		if (sync_old) {
++			synchronize_rcu();
++			zx279133_tun_ctx_free(sync_old);
++		}
++		return ret;
++	case ZTE_NPU_TUN_V2_OP_UPDATE_PORTS:
++		mutex_lock(&np->access);
++		eth = np->eth;
++		if (!eth) {
++			mutex_unlock(&np->access);
++			return -ENODEV;
++		}
++		ret = zx279133_tun_v2_update_ports(eth, req);
++		if (!ret)
++			zx279133_tun_v2_fill_stats(eth, req);
++		mutex_unlock(&np->access);
++		return ret;
++	case ZTE_NPU_TUN_V2_OP_DIRECT_BATCH:
++		mutex_lock(&np->access);
++		eth = np->eth;
++		if (!eth) {
++			mutex_unlock(&np->access);
++			return -ENODEV;
++		}
++		ret = zx279133_tun_v2_direct_batch(eth, req);
++		if (!ret)
++			zx279133_tun_v2_fill_stats(eth, req);
++		mutex_unlock(&np->access);
++		return ret;
++	case ZTE_NPU_TUN_V2_OP_DIRECT_FLUSH:
++		mutex_lock(&np->access);
++		eth = np->eth;
++		if (!eth) {
++			mutex_unlock(&np->access);
++			return -ENODEV;
++		}
++		zx279133_tun_v2_direct_flush(eth);
++		zx279133_tun_v2_fill_stats(eth, req);
++		mutex_unlock(&np->access);
++		return 0;
++	case ZTE_NPU_TUN_V2_OP_GET_STATS:
++		mutex_lock(&np->access);
++		eth = np->eth;
++		if (!eth) {
++			mutex_unlock(&np->access);
++			return -ENODEV;
++		}
++		zx279133_tun_v2_fill_stats(eth, req);
++		mutex_unlock(&np->access);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++EXPORT_SYMBOL_GPL(zte_nppt_tun_v2_op);
+ 
+ int zte_nppt_qos_status(struct zte_nppt *np, struct zte_npu_qos_status *st)
+ {
+@@ -4378,6 +4560,40 @@
  }
  EXPORT_SYMBOL_GPL(zte_nppt_qos_telemetry);
  
@@ -2421,7 +4701,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  int zte_nppt_qos_op(struct zte_nppt *np, const struct zte_npu_qos_op_req *req)
  {
  	struct zx279133_eth *eth;
-@@ -4394,8 +4513,20 @@
+@@ -4394,8 +4610,20 @@
  		}
  		mutex_unlock(&np->access);
  		if (req->flags_mask & ZTE_NPU_QOS_F_SQM_ENABLED) {
@@ -2444,7 +4724,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			if (ret)
  				return ret;
  		}
-@@ -4410,6 +4541,62 @@
+@@ -4410,6 +4638,62 @@
  				eth, !!(req->flags_val & ZTE_NPU_QOS_F_QUEUE_SPLIT));
  			mutex_unlock(&np->access);
  		}
@@ -2507,7 +4787,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		return ret;
  	}
  	mutex_lock(&np->access);
-@@ -4928,6 +5115,29 @@
+@@ -4928,6 +5212,29 @@
  }
  EXPORT_SYMBOL_GPL(zte_nppt_sqm_enabled);
  
@@ -4332,7 +6612,35 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  			ret = -EINVAL;
  			break;
  		}
-@@ -4869,7 +5451,8 @@
+@@ -4866,10 +5448,36 @@
+ 		kfree(treq);
+ 		break;
+ 	}
++	case ZTE_NPU_CTL_IOC_TUN_CFG_V2: {
++		struct zte_npu_tun_v2_req *vreq;
++
++		vreq = kzalloc(sizeof(*vreq), GFP_KERNEL);
++		if (!vreq) {
++			ret = -ENOMEM;
++			break;
++		}
++		if (copy_from_user(vreq, uarg, sizeof(*vreq))) {
++			kfree(vreq);
++			ret = -EFAULT;
++			break;
++		}
++		if (vreq->op != ZTE_NPU_TUN_V2_OP_GET_STATS &&
++		    !capable(CAP_NET_ADMIN)) {
++			kfree(vreq);
++			ret = -EPERM;
++			break;
++		}
++		ret = zte_nppt_tun_v2_op(o->np, vreq);
++		if (!ret && copy_to_user(uarg, vreq, sizeof(*vreq)))
++			ret = -EFAULT;
++		kfree(vreq);
++		break;
++	}
  	case ZTE_NPU_CTL_IOC_MESH_ROAM: {
  		struct zte_npu_mesh_roam_req mreq;
  		struct zx279133_flow_entry *entry;
@@ -4342,7 +6650,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  		u32 flow_flushed = 0;
  		bool all_bh;
  
-@@ -4891,7 +5474,9 @@
+@@ -4891,7 +5499,9 @@
  			break;
  		if (!zte_nppt_begin(o->np)) {
  			mutex_lock(&o->lock);
@@ -4353,7 +6661,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  				if (entry->retired || entry->refused)
  					continue;
  				if (!all_bh &&
-@@ -4942,9 +5527,16 @@
+@@ -4942,9 +5552,16 @@
  {
  	int ret;
  
@@ -4371,7 +6679,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  #if IS_ENABLED(CONFIG_IPV6)
  	ret = register_inet6addr_notifier(&zx279133_offload_inet6addr_nb);
  	if (ret)
-@@ -4979,6 +5571,8 @@
+@@ -4979,6 +5596,8 @@
  err_inet:
  #endif
  	unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
@@ -4380,7 +6688,7 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  	return ret;
  }
  
-@@ -4995,6 +5589,7 @@
+@@ -4995,6 +5614,7 @@
  	unregister_inetaddr_notifier(&zx279133_offload_inetaddr_nb);
  	zte_nppt_unregister_client(&zx279133_offload_ops);
  	cancel_work_sync(&zx279133_ft_resync_work);
@@ -4546,6 +6854,15 @@ Signed-off-by: ZWRT Engineering <dev@zwrt.local>
  void zx279133_hosts_show(struct zx279133_host_manager *manager, struct seq_file *s);
  int zx279133_nppt_topology_reset(struct zte_nppt *np);
  struct zx279133_wifi_sta_snap;
+@@ -79,6 +84,8 @@
+ int zx279133_host_limit(struct zx279133_host_manager *manager,
+ 			struct zte_nppt_host *host, u8 slot,
+ 			bool upload, bool download);
++bool zx279133_host_has_download_limit(struct zx279133_host_manager *manager,
++				      const u8 *mac);
+ void zx279133_host_watch(struct zx279133_host_manager *manager,
+ 			 u8 slot, const u8 *mac);
+ u32 zx279133_hosts_flush_roam_mac(struct zx279133_host_manager *manager,
 --- a/drivers/net/ethernet/zte/zx279133-shared-stats.h
 +++ b/drivers/net/ethernet/zte/zx279133-shared-stats.h
 @@ -76,7 +76,7 @@

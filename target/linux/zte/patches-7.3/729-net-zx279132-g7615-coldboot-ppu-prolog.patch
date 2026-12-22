@@ -34,7 +34,7 @@ strictly gated on is_zx279132 / zte,zx279132, zero impact on ZX279133):
  	bool vid_key_active;
 --- a/drivers/net/ethernet/zte/zx279133-main.c
 +++ b/drivers/net/ethernet/zte/zx279133-main.c
-@@ -2003,9 +2003,12 @@
+@@ -2004,9 +2004,12 @@
  		set_bit(zx279133_pon_hw_port(eth), &eth->multi_wan_ports);
  	ndev->hw_features |= NETIF_F_HW_VLAN_CTAG_FILTER;
  	ndev->features |= NETIF_F_HW_VLAN_CTAG_FILTER;

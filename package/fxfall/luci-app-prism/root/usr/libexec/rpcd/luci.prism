@@ -153,6 +153,17 @@ case "$1" in
 						rc=$?
 						printf '{"ok":%s,"action":"fw_reload"}\n' "$( [ "$rc" -eq 0 ] && echo true || echo false )"
 						;;
+					direct_flush)
+						if [ -x "$MEM" ]; then
+							"$MEM" direct-flush >/dev/null 2>&1
+							rc=$?
+						else
+							rc=1
+						fi
+						nft flush set inet prism dynamic_direct_v4 >/dev/null 2>&1 || true
+						nft flush set inet prism dynamic_direct_v6 >/dev/null 2>&1 || true
+						printf '{"ok":%s,"action":"direct_flush"}\n' "$( [ "$rc" -eq 0 ] && echo true || echo false )"
+						;;
 					*)
 						printf '{"ok":false,"error":"unknown action"}\n'
 						;;

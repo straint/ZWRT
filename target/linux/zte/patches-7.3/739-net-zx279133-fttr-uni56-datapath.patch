@@ -273,7 +273,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  	for (i = 0; i < ARRAY_SIZE(eth->phys_ports); i++)
  		zx279133_netdev_stats_init(&eth->phys_ports[i].stats);
  	zx279133_netdev_stats_init(&eth->pon_stats);
-@@ -2241,15 +2248,25 @@
+@@ -2242,15 +2249,25 @@
  		return dev_err_probe(dev, ret,
  				     "failed to register companion LAN netdev\n");
  
@@ -893,7 +893,15 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
 --- a/drivers/net/ethernet/zte/zx279133-idm.c
 +++ b/drivers/net/ethernet/zte/zx279133-idm.c
-@@ -407,7 +407,9 @@
+@@ -28,6 +28,7 @@
+ #include <net/page_pool/helpers.h>
+ #include <net/xdp.h>
+ #include <net/xdp_sock_drv.h>
++#include <uapi/linux/zte_npu_ctl.h>
+ 
+ #include "zx279133.h"
+ 
+@@ -407,7 +408,9 @@
  
  	if (eth->multi_port_mode)
  		return port == 0 || (port >= 1 && port <= 6) ||
@@ -904,7 +912,100 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	if (lan_source)
  		return port == ZX279133_LAN_TX_PORT ||
-@@ -726,13 +728,28 @@
+@@ -673,12 +676,61 @@
+ 	return false;
+ }
+ 
++static __always_inline bool
++zx279133_ip4_range_contains(const struct zte_npu_ip4_range *arr, u32 n,
++			    u32 ip_host)
++{
++	u32 lo = 0U, hi = n;
++
++	while (lo < hi) {
++		u32 mid = lo + ((hi - lo) >> 1);
++
++		if (ip_host < arr[mid].start_host)
++			hi = mid;
++		else if (ip_host > arr[mid].end_host)
++			lo = mid + 1U;
++		else
++			return true;
++	}
++	return false;
++}
++
++static __always_inline bool
++zx279133_ip6_range_contains(const struct zte_npu_ip6_range *arr, u32 n,
++			    u64 hi_host, u64 lo_host)
++{
++	u32 lo = 0U, hi = n;
++
++	while (lo < hi) {
++		u32 mid = lo + ((hi - lo) >> 1);
++		u64 s_hi = be64_to_cpu(arr[mid].start_hi);
++		u64 s_lo = be64_to_cpu(arr[mid].start_lo);
++		u64 e_hi = be64_to_cpu(arr[mid].end_hi);
++		u64 e_lo = be64_to_cpu(arr[mid].end_lo);
++
++		if (hi_host < s_hi || (hi_host == s_hi && lo_host < s_lo))
++			hi = mid;
++		else if (hi_host > e_hi || (hi_host == e_hi && lo_host > e_lo))
++			lo = mid + 1U;
++		else
++			return true;
++	}
++	return false;
++}
++
+ static inline bool
+ zx279133_idm_tun_match_src_mac(const struct zx279133_tun_ctx *ctx,
+ 			       const u8 *src_mac)
+ {
+-	u8 i;
+-
++	const struct zx279133_tun_v2_policy *pol = ctx->v2_pol;
++	unsigned int i;
++
++	if (pol && pol->lan_mac_cnt) {
++		for (i = 0; i < pol->lan_mac_cnt; i++) {
++			if (ether_addr_equal(src_mac, pol->lan_macs[i]))
++				return true;
++		}
++	}
+ 	for (i = 0; i < ctx->bypass_mac_cnt; i++) {
+ 		if (ether_addr_equal(src_mac, ctx->bypass_macs[i]))
+ 			return true;
+@@ -708,11 +760,28 @@
+ 	return false;
+ }
+ 
++static inline bool
++zx279133_idm_tun_port_disallowed(const struct zx279133_eth *eth,
++				 const struct zx279133_tun_ctx *ctx,
++				 u8 proto, u16 sport, u16 dport, u32 meta3)
++{
++	bool is_udp = proto == IPPROTO_UDP;
++
++	if (!(meta3 & ZX279133_PPU_META3_HASH_VALID) &&
++	    !zx279133_tun_dport_bitmap_test(eth, is_udp, dport))
++		return true;
++	if (unlikely(ctx->bypass_port_cnt) &&
++	    zx279133_idm_tun_bypass_port(ctx, proto, sport, dport))
++		return true;
++	return false;
++}
++
+ static struct net_device *
+ zx279133_idm_tun_lookup_v4(const struct zx279133_tun_ctx *ctx,
+ 			   __be32 saddr_be, __be32 daddr_be)
+ {
+ 	struct flowi4 fl4 = {
++		.flowi4_mark = ctx->route_fwmark,
+ 		.saddr = saddr_be,
+ 		.daddr = daddr_be,
+ 	};
+@@ -726,13 +795,32 @@
  }
  
  static struct net_device *
@@ -915,17 +1016,22 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			   const u8 *saddr_raw, const u8 *daddr_raw)
  {
  #if IS_ENABLED(CONFIG_IPV6)
+-	struct flowi6 fl6 = {};
 +	u64 d_lo = get_unaligned((const u64 *)(daddr_raw + 8));
 +	u64 s_lo = get_unaligned((const u64 *)(saddr_raw + 8));
 +	unsigned int cslot = hash_64(d_lo ^ rol64(s_lo, 17), 4);
 +	int genid = rt_genid_ipv6(&init_net);
- 	struct flowi6 fl6 = {};
++	struct flowi6 fl6 = {
++		.flowi6_mark = ctx->route_fwmark,
++	};
  	struct dst_entry *dst;
  	struct net_device *out_dev = NULL;
 +
 +	if (likely(eth->tun_v6_rt_cache[secondary][cslot].valid &&
 +		   eth->tun_v6_rt_cache[secondary][cslot].ctx == ctx &&
 +		   eth->tun_v6_rt_cache[secondary][cslot].genid == genid &&
++		   eth->tun_v6_rt_cache[secondary][cslot].fwmark ==
++			   ctx->route_fwmark &&
 +		   !memcmp(eth->tun_v6_rt_cache[secondary][cslot].daddr,
 +			   daddr_raw, 16) &&
 +		   !memcmp(eth->tun_v6_rt_cache[secondary][cslot].saddr,
@@ -934,7 +1040,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  
  	memcpy(fl6.saddr.s6_addr, saddr_raw, 16);
  	memcpy(fl6.daddr.s6_addr, daddr_raw, 16);
-@@ -742,6 +759,12 @@
+@@ -742,6 +830,13 @@
  			out_dev = zx279133_idm_tun_match_dev(ctx, dst->dev);
  		dst_release(dst);
  	}
@@ -943,11 +1049,12 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
 +	eth->tun_v6_rt_cache[secondary][cslot].ctx = ctx;
 +	eth->tun_v6_rt_cache[secondary][cslot].dev = out_dev;
 +	eth->tun_v6_rt_cache[secondary][cslot].genid = genid;
++	eth->tun_v6_rt_cache[secondary][cslot].fwmark = ctx->route_fwmark;
 +	eth->tun_v6_rt_cache[secondary][cslot].valid = true;
  	return out_dev;
  #else
  	return NULL;
-@@ -867,17 +890,26 @@
+@@ -867,17 +962,26 @@
  		u8 source_port = (word1 >> 16) & 0x3f;
  		u16 eth_proto;
  
@@ -979,18 +1086,254 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		else if (source_port == 4)
  			rx_ndev = eth->phys_ports[0].ndev;
  		else if (source_port == 3)
-@@ -1127,7 +1159,9 @@
- 		    ctx->fakeip6_net_hi_be) {
+@@ -920,6 +1024,14 @@
+ 		l3_offset = 10;
+ 	}
+ 
++	if (ctx->ppu_dport_armed &&
++	    (meta3 & ZX279133_PPU_META3_HASH_VALID) &&
++	    !(meta3 & ZX279133_PPU_META3_TUN_PORT_ALLOW)) {
++		u64_stats_inc(&stats->rx_tun_dport_bypasses);
++		u64_stats_inc(&stats->rx_tun_bypass_hits);
++		return false;
++	}
++
+ 	if (unlikely(ctx->classify_tcp && ctx->tcp_bypass_all) &&
+ 	    (meta3 & ZX279133_PPU_META3_TCP_CLASS)) {
+ 		if (zx279133_idm_tun_tcp_classify((const u8 *)data + l3_offset,
+@@ -939,12 +1051,14 @@
+ 		goto out_maybe_fallback;
+ 
+ 	has_src_mac = (l3_offset >= ETH_HLEN);
+-	if (unlikely(ctx->bypass_mac_cnt)) {
++	if (unlikely(ctx->bypass_mac_cnt ||
++		     (ctx->v2_pol && ctx->v2_pol->lan_mac_cnt))) {
+ 		if (unlikely(!has_src_mac))
+ 			return false;
+ 		mac_matched = zx279133_idm_tun_match_src_mac(
+ 			ctx, (const u8 *)data + ETH_ALEN);
+ 		if (unlikely(!ctx->acl_whitelist && mac_matched)) {
++			u64_stats_inc(&stats->rx_tun_cn_acl_bypasses);
+ 			u64_stats_inc(&stats->rx_tun_bypass_hits);
+ 			return false;
+ 		}
+@@ -986,18 +1100,32 @@
+ 			     ipv4_is_linklocal_169(daddr_be) ||
+ 			     zx279133_idm_tun_is_local_v4(ctx, daddr_be)))
+ 			goto out_maybe_fallback;
+-		if (unlikely(ctx->acl_whitelist)) {
+-			if (!mac_matched &&
+-			    (!ctx->bypass_ip_cnt ||
+-			     !zx279133_idm_tun_match_src_ip4(ctx, saddr_be))) {
++		{
++			const struct zx279133_tun_v2_policy *pol = ctx->v2_pol;
++			u32 s_host = ntohl(saddr_be);
++			bool lan_v2_hit = pol && pol->lan_acl_v4_cnt &&
++				zx279133_ip4_range_contains(pol->lan_acl_v4,
++							    pol->lan_acl_v4_cnt,
++							    s_host);
++
++			if (unlikely(ctx->acl_whitelist)) {
++				bool legacy_hit = ctx->bypass_ip_cnt &&
++					zx279133_idm_tun_match_src_ip4(ctx, saddr_be);
++
++				if (!mac_matched && !lan_v2_hit && !legacy_hit) {
++					u64_stats_inc(&stats->rx_tun_cn_acl_bypasses);
++					u64_stats_inc(&stats->rx_tun_bypass_hits);
++					return false;
++				}
++			} else if (unlikely(lan_v2_hit ||
++					    (ctx->bypass_ip_cnt &&
++					     zx279133_idm_tun_bypass_ip4(ctx,
++									 saddr_be,
++									 daddr_be)))) {
++				u64_stats_inc(&stats->rx_tun_cn_acl_bypasses);
+ 				u64_stats_inc(&stats->rx_tun_bypass_hits);
+ 				return false;
+ 			}
+-		} else if (unlikely(ctx->bypass_ip_cnt &&
+-				    zx279133_idm_tun_bypass_ip4(ctx, saddr_be,
+-								daddr_be))) {
+-			u64_stats_inc(&stats->rx_tun_bypass_hits);
+-			return false;
+ 		}
+ 		payload_len = ip_len - sizeof(struct iphdr);
+ 		if (proto == IPPROTO_TCP) {
+@@ -1011,10 +1139,8 @@
+ 				goto out_maybe_fallback;
+ 			sport = get_unaligned_be16(l3_tail + 18);
+ 			dport = get_unaligned_be16(l3_tail + 20);
+-			if (unlikely(ctx->bypass_port_cnt &&
+-				     zx279133_idm_tun_bypass_port(ctx, proto,
+-								  sport,
+-								  dport))) {
++			if (unlikely(zx279133_idm_tun_port_disallowed(
++				    eth, ctx, proto, sport, dport, meta3))) {
+ 				u64_stats_inc(&stats->rx_tun_bypass_hits);
+ 				return false;
+ 			}
+@@ -1028,10 +1154,8 @@
+ 				goto out_maybe_fallback;
+ 			sport = get_unaligned_be16(l3_tail + 18);
+ 			dport = get_unaligned_be16(l3_tail + 20);
+-			if (unlikely(ctx->bypass_port_cnt &&
+-				     zx279133_idm_tun_bypass_port(ctx, proto,
+-								  sport,
+-								  dport))) {
++			if (unlikely(zx279133_idm_tun_port_disallowed(
++				    eth, ctx, proto, sport, dport, meta3))) {
+ 				u64_stats_inc(&stats->rx_tun_bypass_hits);
+ 				return false;
+ 			}
+@@ -1046,6 +1170,23 @@
+ 		    (daddr_be & ctx->fakeip4_mask_be) == ctx->fakeip4_net_be) {
+ 			target_dev = ctx->devs[ctx->fakeip_idx];
+ 		} else if (ctx->route_fib) {
++			const struct zx279133_tun_v2_policy *pol = ctx->v2_pol;
++			u32 d_host = ntohl(daddr_be);
++
++			if (zx279133_direct_cache_lookup(eth, AF_INET, 0,
++							 (u64)d_host)) {
++				u64_stats_inc(&stats->rx_tun_direct_ht_hits);
++				u64_stats_inc(&stats->rx_tun_bypass_hits);
++				return false;
++			}
++			if (pol && pol->bypass_v4_cnt &&
++			    zx279133_ip4_range_contains(pol->bypass_v4,
++							pol->bypass_v4_cnt,
++							d_host)) {
++				u64_stats_inc(&stats->rx_tun_cn_acl_bypasses);
++				u64_stats_inc(&stats->rx_tun_bypass_hits);
++				return false;
++			}
+ 			target_dev = zx279133_idm_tun_lookup_v4(ctx, saddr_be,
+ 								daddr_be);
+ 			if (target_dev)
+@@ -1054,17 +1195,15 @@
+ 		if (!target_dev)
+ 			goto out_maybe_fallback;
+ 	} else {
+-		__be64 daddr_hi_be;
++		const struct zx279133_tun_v2_policy *pol = ctx->v2_pol;
++		__be64 saddr_hi_be, saddr_lo_be, daddr_hi_be, daddr_lo_be;
+ 		u16 daddr_hi16, sport, dport;
+ 		u8 nexthdr, hop_limit;
++		bool lan_v6_hit;
+ 
+ 		if (unlikely(avail_len < sizeof(struct ipv6hdr) + 8 ||
+ 			     ((meta0_hi >> 12) & 0xfU) != 6U))
+ 			goto out_maybe_fallback;
+-		if (unlikely(ctx->acl_whitelist && !mac_matched)) {
+-			u64_stats_inc(&stats->rx_tun_bypass_hits);
+-			return false;
+-		}
+ 		payload_len = get_unaligned_be16(l3_tail + 2);
+ 		ip_len = sizeof(struct ipv6hdr) + payload_len;
+ 		if (unlikely(payload_len < 8 || ip_len > avail_len))
+@@ -1075,12 +1214,32 @@
+ 			     (nexthdr != IPPROTO_TCP && nexthdr != IPPROTO_UDP &&
+ 			      !(ctx->route_fib && nexthdr == IPPROTO_ICMPV6))))
+ 			goto out_maybe_fallback;
++		saddr_hi_be = get_unaligned((const __be64 *)(l3_tail + 6));
++		saddr_lo_be = get_unaligned((const __be64 *)(l3_tail + 14));
+ 		daddr_hi_be = get_unaligned((const __be64 *)(l3_tail + 22));
++		daddr_lo_be = get_unaligned((const __be64 *)(l3_tail + 30));
+ 		daddr_hi16 = get_unaligned_be16(l3_tail + 22);
+ 		if (unlikely((daddr_hi16 & 0xff00U) == 0xff00U ||
+ 			     (daddr_hi16 & 0xffc0U) == 0xfe80U ||
+-			     daddr_hi_be == 0))
++			     (daddr_hi_be == 0 && daddr_lo_be == cpu_to_be64(1ULL)) ||
++			     (daddr_hi_be == 0 && daddr_lo_be == 0)))
+ 			goto out_maybe_fallback;
++		lan_v6_hit = pol && pol->lan_acl_v6_cnt &&
++			zx279133_ip6_range_contains(pol->lan_acl_v6,
++						    pol->lan_acl_v6_cnt,
++						    be64_to_cpu(saddr_hi_be),
++						    be64_to_cpu(saddr_lo_be));
++		if (unlikely(ctx->acl_whitelist)) {
++			if (!mac_matched && !lan_v6_hit) {
++				u64_stats_inc(&stats->rx_tun_cn_acl_bypasses);
++				u64_stats_inc(&stats->rx_tun_bypass_hits);
++				return false;
++			}
++		} else if (unlikely(lan_v6_hit)) {
++			u64_stats_inc(&stats->rx_tun_cn_acl_bypasses);
++			u64_stats_inc(&stats->rx_tun_bypass_hits);
++			return false;
++		}
+ 		if (nexthdr == IPPROTO_TCP) {
+ 			u8 doff;
+ 
+@@ -1092,10 +1251,8 @@
+ 				goto out_maybe_fallback;
+ 			sport = get_unaligned_be16(l3_tail + 38);
+ 			dport = get_unaligned_be16(l3_tail + 40);
+-			if (unlikely(ctx->bypass_port_cnt &&
+-				     zx279133_idm_tun_bypass_port(ctx, nexthdr,
+-								  sport,
+-								  dport))) {
++			if (unlikely(zx279133_idm_tun_port_disallowed(
++				    eth, ctx, nexthdr, sport, dport, meta3))) {
+ 				u64_stats_inc(&stats->rx_tun_bypass_hits);
+ 				return false;
+ 			}
+@@ -1109,10 +1266,8 @@
+ 				goto out_maybe_fallback;
+ 			sport = get_unaligned_be16(l3_tail + 38);
+ 			dport = get_unaligned_be16(l3_tail + 40);
+-			if (unlikely(ctx->bypass_port_cnt &&
+-				     zx279133_idm_tun_bypass_port(ctx, nexthdr,
+-								  sport,
+-								  dport))) {
++			if (unlikely(zx279133_idm_tun_port_disallowed(
++				    eth, ctx, nexthdr, sport, dport, meta3))) {
+ 				u64_stats_inc(&stats->rx_tun_bypass_hits);
+ 				return false;
+ 			}
+@@ -1124,10 +1279,31 @@
+ 		}
+ 		if (ctx->fakeip_idx >= 0 && ctx->fakeip6_mask_hi_be &&
+ 		    (daddr_hi_be & ctx->fakeip6_mask_hi_be) ==
+-		    ctx->fakeip6_net_hi_be) {
++		    ctx->fakeip6_net_hi_be &&
++		    (daddr_lo_be & ctx->fakeip6_mask_lo_be) ==
++		    ctx->fakeip6_net_lo_be) {
  			target_dev = ctx->devs[ctx->fakeip_idx];
  		} else if (ctx->route_fib) {
 -			target_dev = zx279133_idm_tun_lookup_v6(ctx, l3_tail + 6,
++			u64 d_hi = be64_to_cpu(daddr_hi_be);
++			u64 d_lo = be64_to_cpu(daddr_lo_be);
++
++			if (zx279133_direct_cache_lookup(eth, AF_INET6,
++							 d_hi, d_lo)) {
++				u64_stats_inc(&stats->rx_tun_direct_ht_hits);
++				u64_stats_inc(&stats->rx_tun_bypass_hits);
++				return false;
++			}
++			if (pol && pol->bypass_v6_cnt &&
++			    zx279133_ip6_range_contains(pol->bypass_v6,
++							pol->bypass_v6_cnt,
++							d_hi, d_lo)) {
++				u64_stats_inc(&stats->rx_tun_cn_acl_bypasses);
++				u64_stats_inc(&stats->rx_tun_bypass_hits);
++				return false;
++			}
 +			target_dev = zx279133_idm_tun_lookup_v6(eth, ctx,
 +								secondary,
 +								l3_tail + 6,
  								l3_tail + 22);
  			if (target_dev)
  				route_hit = true;
-@@ -1835,6 +1869,7 @@
+@@ -1212,6 +1388,8 @@
+ 	u64_stats_add(&stats->rx_tun_xmit_bytes, ip_len);
+ 	if (route_hit)
+ 		u64_stats_inc(&stats->rx_tun_route_hits);
++	else
++		u64_stats_inc(&stats->rx_tun_fakeip_hits);
+ 	if (eth->tun_xdp_cnt[secondary] &&
+ 	    eth->tun_xdp_dev[secondary] != target_dev)
+ 		zx279133_idm_tun_flush(eth, secondary, stats);
+@@ -1835,6 +2013,7 @@
  			} else if (eth->multi_port_mode) {
  				bool zx201_rx = eth->zx201_tagging &&
  					(source_port == eth->primary_hw_port ||
@@ -998,7 +1341,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  					 source_port == ZX279133_ZX201_UNI_PORT ||
  					 source_port == ZX279133_ZX201_RJ45_RX_PORT);
  
-@@ -1859,11 +1894,61 @@
+@@ -1859,11 +2038,61 @@
  					rcu_read_unlock();
  					goto release_desc;
  				}
@@ -1063,7 +1406,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				     (eth->zx201_tagging &&
  				      source_port == eth->primary_hw_port &&
  				      skb->len >= VLAN_ETH_HLEN &&
-@@ -1960,10 +2045,11 @@
+@@ -1960,10 +2189,11 @@
  				skb->ip_summed = CHECKSUM_UNNECESSARY;
  				u64_stats_inc(&stats->rx_hw_csum_packets);
  			}
@@ -1077,7 +1420,16 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  				u32 meta3 = le32_to_cpu(READ_ONCE(desc->metadata[3]));
  				bool l4_valid = zx279133_idm_rx_l4_valid(skb);
  				bool esp_valid = !l4_valid &&
-@@ -2784,6 +2870,16 @@
+@@ -2268,7 +2498,7 @@
+ 	rcu_read_lock();
+ 	{
+ 		const struct zx279133_tun_ctx *tun_ctx =
+-			eth->is_zx279132 ? NULL : rcu_dereference(eth->tun_ctx);
++			rcu_dereference(eth->tun_ctx);
+ 
+ 		if (!group) {
+ 			void __iomem *idm = eth->base + ZX279133_IDM_BASE;
+@@ -2784,6 +3014,16 @@
  		    netif_running(miniolt) &&
  		    __netif_subqueue_stopped(miniolt, queue))
  			netif_wake_subqueue(miniolt, queue);
@@ -1094,7 +1446,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  		rcu_read_unlock();
  		for (p = 0; p < ARRAY_SIZE(eth->phys_ports); p++) {
  			struct net_device *pdev = READ_ONCE(eth->phys_ports[p].ndev);
-@@ -3032,6 +3128,8 @@
+@@ -3032,6 +3272,8 @@
  		{
  			struct net_device *c_lan =
  				rcu_access_pointer(eth->companion_lan_ndev);
@@ -1103,7 +1455,7 @@ Signed-off-by: ZWRT Team <dev@zwrt.org>
  			struct net_device *miniolt =
  				rcu_access_pointer(eth->miniolt_ndev);
  			struct net_device *pon = READ_ONCE(eth->pon_ndev);
-@@ -3039,6 +3137,8 @@
+@@ -3039,6 +3281,8 @@
  
  			if (c_lan && i < c_lan->num_tx_queues)
  				netdev_tx_reset_queue(netdev_get_tx_queue(c_lan, i));

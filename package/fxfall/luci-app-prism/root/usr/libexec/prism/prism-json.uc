@@ -615,6 +615,10 @@ let fake6 = trim_str(getenv('PRISM_FAKE6') || 'fc00::/18');
 let tun_addr4 = select_safe_tun_addr4(getenv('PRISM_TUN_ADDR4') || '', fake4);
 let tun_addr6 = select_safe_tun_addr6(getenv('PRISM_TUN_ADDR6') || '', fake6);
 let cache_db = trim_str(getenv('PRISM_CACHE_DB') || getenv('PRISM_CACHE_FILE') || (runtime_dir + '/cache-singbox.db'));
+let local_dns_lines = split_lines(getenv('PRISM_LOCAL_DNS_NAMES') || '');
+let xfrmi_dev = trim_str(getenv('PRISM_XFRMI_DEV') || '');
+if (xfrmi_dev != '' && match(xfrmi_dev, /^[A-Za-z0-9._-]{1,15}$/) == null)
+	xfrmi_dev = '';
 
 // 1. Outbounds & Endpoints Normalization
 let removed_dns_tags = [];
@@ -692,6 +696,20 @@ if (direct_tag == null) {
 }
 tag_map_lc['direct'] = direct_tag;
 
+let xfrmi_tag = '';
+if (xfrmi_dev != '') {
+	xfrmi_tag = 'XFRMI-DIRECT';
+	if (!exists(seen_tags, xfrmi_tag)) {
+		seen_tags[xfrmi_tag] = true;
+		tag_map_lc['xfrmi-direct'] = xfrmi_tag;
+		push(outbounds, {
+			type: 'direct',
+			tag: xfrmi_tag,
+			bind_interface: xfrmi_dev
+		});
+	}
+}
+
 function resolve_non_direct_detour(raw_det) {
 	if (type(raw_det) != 'string')
 		return '';
@@ -721,6 +739,8 @@ for (let ob in outbounds) {
 			else if (lc(m) == 'direct')
 				add_unique_str(valid_members, direct_tag);
 		}
+		if (otype == 'selector' && xfrmi_tag != '' && !(xfrmi_tag in valid_members))
+			push(valid_members, xfrmi_tag);
 		if (length(valid_members) == 0)
 			push(valid_members, direct_tag);
 		ob.outbounds = valid_members;
@@ -884,6 +904,23 @@ if (ipv6_en && fake6 != '')
 	fakeip_srv.inet6_range = fake6;
 valid_dns_tags['dns-fakeip'] = true;
 push(dns_servers, fakeip_srv);
+
+let local_dhcp_dns_tag = null;
+let local_fip_domains = [];
+let local_fip_suffixes = [];
+let local_fip_regexes = [];
+for (let pat in local_dns_lines)
+	classify_fakeip_pattern(pat, local_fip_domains, local_fip_suffixes, local_fip_regexes);
+if (length(local_fip_domains) > 0 || length(local_fip_suffixes) > 0 || length(local_fip_regexes) > 0) {
+	local_dhcp_dns_tag = 'dns-local-dhcp';
+	valid_dns_tags[local_dhcp_dns_tag] = true;
+	push(dns_servers, {
+		type: 'udp',
+		tag: local_dhcp_dns_tag,
+		server: '127.0.0.1',
+		server_port: 53
+	});
+}
 
 function sanitize_dialer_fields(obj) {
 	if (type(obj) != 'object')
@@ -1381,6 +1418,17 @@ if (bypass_cn && cfg_mode != 'global' && acl_wan_mode == 'whitelist') {
 let dns_rules = [
 	{ clash_mode: 'direct', server: direct_dns_tag }
 ];
+
+if (local_dhcp_dns_tag != null) {
+	let local_dhcp_rule = { server: local_dhcp_dns_tag };
+	if (length(local_fip_domains) > 0)
+		local_dhcp_rule.domain = local_fip_domains;
+	if (length(local_fip_suffixes) > 0)
+		local_dhcp_rule.domain_suffix = local_fip_suffixes;
+	if (length(local_fip_regexes) > 0)
+		local_dhcp_rule.domain_regex = local_fip_regexes;
+	push(dns_rules, local_dhcp_rule);
+}
 
 if (length(fip_domains) > 0 || length(fip_suffixes) > 0 || length(fip_regexes) > 0) {
 	let fip_bypass_rule = { server: direct_dns_tag };

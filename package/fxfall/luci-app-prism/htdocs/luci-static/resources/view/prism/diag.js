@@ -231,6 +231,27 @@ return view.extend({
 							E('span', {}, _('目录：/etc/prism/ui（Mihomo 与 sing-box 共用 Clash API 面板）'))
 						])
 					]),
+					E('tr', { 'class': 'tr' }, [
+						E('td', { 'class': 'td left' }, E('strong', {}, _('ZFP4 NPU & SEC 硬件状态'))),
+						E('td', { 'class': 'td left' }, (function() {
+							var hw = st.hw || {};
+							var tv2 = hw.tun_v2 || {};
+							var sec = hw.sec || {};
+							return [
+								tv2.active
+									? api.badge('success', (tv2.soc || 'ZX279133') + ' TUN v2 (0x0e)')
+									: api.badge('neutral', _('TUN v2 未激活')),
+								tv2.ppu_dport_armed
+									? api.badge('info', 'SDT 0x4e (16KiB)')
+									: api.badge('neutral', 'DPORT Off'),
+								sec.available
+									? api.badge('success', 'BTTL SEC Q' + (sec.queue_id != null ? sec.queue_id : 0))
+									: api.badge('neutral', _('SEC 软件栈')),
+								E('span', {}, _('绕行区间 IPv4/v6: ') + (tv2.bypass_v4_ranges || 0) + ' / ' + (tv2.bypass_v6_ranges || 0) +
+									_(' ｜ Direct-HT: ') + (tv2.direct_ht_entries || 0))
+							];
+						})())
+					]),
 
 					E('tr', { 'class': 'tr' }, [
 						E('td', { 'class': 'td left' }, E('strong', {}, _('维护与更新动作'))),
