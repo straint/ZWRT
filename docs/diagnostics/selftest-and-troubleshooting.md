@@ -35,7 +35,7 @@ zwrt-ppu-selftest --toggle-test   # 单独执行 NPU-SQM (zfp-sqm) 运行期动�
 | **`5.zfp-omci-PON-SerDes`** | 校验声明式 PON SerDes HAL、Zone E1 `PC 8944` `zfp-omci` IDM 通道零阻塞与光模块状态（纯以太路由自动标 `SKIP` 且验证 0 槽 `IDLE`） |
 | **`6.zfp-l2b-x2g5-mesh`** | 校验 `RTL8372N` DSA 硬件桥卸载或 `zx279133-ge` + `zfp-l2b` / `zfp-l2b-epon` / `zfp-l2b-wifi` 二层桥接状态，以及 `ZX279201` `zfp-x2g5` / `fttr0` 通路 |
 | **`7.zfp-sqm-split-ELFs`** | 校验 `zfp-sqm`（`PC 10800`）无损热切换、USCH 遥测、6 个核心独立 ELF 完整性，并强制断言 `/dev/zx279133-seddr` 已彻底下线不存在 |
-| **`8.zfp-tun-Prism`** | 校验 `ZX279133` `zfp-tun`（`PC 11800`）双栈 Fake-IP 位树与 `kmod-npu-tun` 协同状态（**注：`ZX279132` 按设计省略 `zfp-tun` 硬件位树，此处显示 `SKIP` 属预期正常表现**） |
+| **`8.zfp-tun-Prism`** | 校验 `zfp-tun`（`PC 11800`）双栈 Fake-IP 位树与 `kmod-npu-tun` 协同状态（`ZX279133` 与 `ZX279132` 判定方式相同） |
 | **`9.zfp-usb-BTTL-SEC`** | 校验设备树 xHCI 门控 `zfp-usb`（`PC 11136..11163`）与 `/dev/zx279133-sec`、`/proc/crypto` BTTL SEC 硬件加解密引擎健康状态 |
 
 ---

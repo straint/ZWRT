@@ -35,7 +35,7 @@ zwrt-ppu-selftest --toggle-test   # Lossless runtime NPU-SQM (zfp-sqm) hook arm/
 | **`5.zfp-omci-PON-SerDes`** | Verifies declarative PON SerDes HAL, Zone E1 `PC 8944` `zfp-omci` IDM queue health, and optical state (`SKIP` + 0-slot `IDLE` on pure Ethernet routers) |
 | **`6.zfp-l2b-x2g5-mesh`** | Verifies `RTL8372N` DSA bridge offload or `zx279133-ge` + `zfp-l2b` / `zfp-l2b-epon` / `zfp-l2b-wifi` L2 bridge state, plus `ZX279201` `zfp-x2g5` / `fttr0` datapath |
 | **`7.zfp-sqm-split-ELFs`** | Verifies `zfp-sqm` (`PC 10800`) lossless hot-toggle, USCH telemetry, 6 split core ELFs, and asserts `/dev/zx279133-seddr` is absent post-decommission |
-| **`8.zfp-tun-Prism`** | Verifies `ZX279133` `zfp-tun` (`PC 11800`) dual-stack Fake-IP bit-trie and `kmod-npu-tun` state (**Note: `ZX279132` intentionally omits the `zfp-tun` hardware bit-trie, so `SKIP` on `ZX279132` is expected by design**) |
+| **`8.zfp-tun-Prism`** | Verifies `zfp-tun` (`PC 11800`) dual-stack Fake-IP bit-trie and `kmod-npu-tun` state (checked the same way on `ZX279133` and `ZX279132`) |
 | **`9.zfp-usb-BTTL-SEC`** | Verifies DT `xHCI`-gated `zfp-usb` (`PC 11136..11163`) and `/dev/zx279133-sec` + `/proc/crypto` BTTL SEC hardware crypto engine health |
 
 ---

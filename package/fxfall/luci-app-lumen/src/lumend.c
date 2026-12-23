@@ -683,6 +683,14 @@ int main(int argc, char **argv)
 			conf_path = argv[++i];
 		else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc)
 			pid_path = argv[++i];
+		else {
+			bool help = strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0;
+
+			/* Never start a second daemon */
+			fprintf(help ? stdout : stderr,
+				"Usage: lumend [-c <config>] [-p <pidfile>] | -v | compile | status | ddns-sync | acme-issue | acme-renew-all | save-manual-cert | crypto\n");
+			return help ? 0 : 2;
+		}
 	}
 
 	signal(SIGPIPE, SIG_IGN);

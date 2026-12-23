@@ -41,8 +41,8 @@ ZWRT v4.0 (`next` mainline) delivers a three-layer lockless/ordered hardware acc
 | :--- | :--- | :--- | :--- | :--- |
 | **Zone B** | `0 .. 5271` (5,272) | Stock OEM baseline | None (atomic anchor hooks only) | Never bulk-overwrite; anchor hooks require `-ESTALE` verification |
 | **Zone G** | `5272 .. 8191` (2,920) | `5272 .. 5747` (476) | **`5748 .. 8191` (2,444 Frozen)** | **Strictly Frozen**: `<= 16`-slot direct `13-bit CBR/BREG` target stubs only |
-| **Zone E1** | `8192 .. 10799` (2,608) | `8192 .. 8955` (133)<br>`8956 .. 9323` (132-only) | **`9324 .. 10799` (1,476 Open)** | General `>= 8192` zero-self-CBR forwarding pool (clear of 132 trampolines) |
-| **Zone E2A** | `10800 .. 11799` (1,000) | `10800 .. 11327` (528) | **`11328 .. 11799` (472 Open)** | SQM / Wi-Fi WOE / Companion 2.5G / FTTR / Tunnel extension pool |
+| **Zone E1** | `8192 .. 10799` (2,608) | `8192 .. 8955` (133)<br>`8956 .. 9323` (132-only)<br>`9324 .. 9355` (32, `ZX279133` DDR4 chain)<br>`9356 .. 9367` (12, `zfp-ack-boost`) | **`9368 .. 10799` (1,432 Open)** | General `>= 8192` zero-self-CBR forwarding pool (clear of 132 trampolines) |
+| **Zone E2A** | `10800 .. 11799` (1,000) | `10800 .. 11371`, `11384 .. 11427` (616); `11428 .. 11447` (20) reserved for the FTTR lane (see `zx279133.h`, `ZFP_FTTR_OLT_LANE_END` assert bound); `11372 .. 11383` (12) unused gap below it | **`11448 .. 11799` (352 Open)** | SQM / Wi-Fi WOE / Companion 2.5G / FTTR / Tunnel extension pool |
 | **Zone E2B** | `11800 .. 12207` (408) | `11800 .. 11879` (80) | **`11880 .. 12207` (328 Open)** | Proxy / TUN / Fragmentation pool (`12208+` / `16304+` OEM tail no-go zone) |
 
 ### Exact `zfp-*` Hardware Accelerator Directory
@@ -60,10 +60,16 @@ ZWRT v4.0 (`next` mainline) delivers a three-layer lockless/ordered hardware acc
 | **`zfp-omci`** | Zone E1 (`8944..8955`, 12) | Native PON OMCI management channel IDM hardware TX/RX acceleration | PON boards only; 0-slot `IDLE` on pure Ethernet routers |
 | **`zx279132-tramp`** | Zone E1 (`8956..9323`, 368) | `ZX279132`-specific: 57 `0x533` SE indirect lookup trampolines (`8956..9211`), `SDT26` hit tail (`9212..9231`) & cold-boot SPR zeroing prologue (`9232..9323`) | Loaded on `ZX279132` only; `IDLE` on `ZX279133` |
 | **`zfp-sqm`** | Zone E2A (`10800..10807`, 8) | NPU Smart SQM v5 queue dispatch & extended `PLCR-4K` policer hook (lossless hot-toggle at `PC 2334`) | Lossless runtime dynamic enable/disable |
+| **`zfp-sqm-pipe`** | Zone E2A (`11328..11371`, 44), entered from `zfp-sqm` `10807` | SQM v6.1 leaf policer → WAN downstream parent pipe (`PLCR 4095`) → yellow to ECN CE marking | Loaded and scrubbed with `zfp-sqm` |
+| **`zfp-ack-boost`** | Zone E1 (`9356..9367`, 12) + hook at `346` (single port) or `8916` (multi-port) | Upstream pure TCP ACK promotion to Q2 while SQM is on | Loaded and scrubbed with `zfp-sqm` |
 | **`zfp-acl`** | Zone E2A (`10808..10823`, 16) | Per-client source-MAC hardware rate limiting & ACL gate (`O(1)` MAC hash in `zx279133-host`) | Coordinated with `zte-client-limits` |
 | **`zfp-wifi`** / **`zfp-wmm`** | Zone E2A (`10824..10875`, 52) | Wireless fastpath, `wifi_wcid_valid` bitmap, per-VAP isolation & VLAN PCP / DSCP→WMM priority restoration | `zfp-wifi` resident; `zfp-wmm` gated by hardware WOE |
+| **`zfp-l2b-ut-ovf`** | Zone E2A (`11576..11579`) | Seventh untagged LAN ingress port of `zfp-l2b` | Written only when seven ports are needed; `IDLE` otherwise |
 | **`zfp-usb`** | Zone E2A (`11136..11163`, 28) | USB NIC / peripheral NPU hardware loopback fastpath (dedicated vport 47 / SSCH Port 0) | Dynamically gated by active DT `xHCI` nodes |
 | **`zfp-mesh`** / **`zfp-fttr`** | Zone E2A (`11180..11195`, `11316..11327`) | FTTR `UNI56` TX/RX fastpath (`zfp-fttr`, 12 slots) & 802.11s / 4-addr WDS Mesh backhaul fastpath | On-demand for companion FTTR & Mesh topologies |
+| **`zfp-fttr-l2hp`** / **`zfp-fttr-hp`** / **`zfp-fttr-hp-miss`** | Zone E2A (`11384..11391`, `11392..11403`, `11404..11411`, 28) + hooks at `zfp-fttr` `11321`/`11322` and `zfp-l2b` `5457`/`5598` | Slave-to-slave (UNI56 → UNI56) L2 forwarding with split horizon while upstream is in hardware | Loaded and scrubbed with `fttr_up_hw` |
+| **`zfp-fttr-gem-tail`** / **`zfp-fttr-roam`** | Zone E2A (`11412..11419`, `11420..11427`, 16) + hooks at active RX hash tail & `zfp-x2g5-in` `11131` | Preserves FTTR ingress GEM to CPU and detects client roaming across slave ONUs | Loaded and scrubbed with `fttr_up_hw` |
+| **`zfp-fttr-mcgem`** | Zone E2A (`11672..11679`, 8) + hook at `zfp-fttr` `11325` | Stamps FTTR hardware multicast copies with `fttr_mc_gem` (`0x0ffd`) while keeping broadcast on `0x0ffe` | Loaded and scrubbed with `fttr_mc_gem` |
 | **`zfp-tun`** | Zone E2B (`11800..11855`, 56) | Dual-stack Fake-IP Bit-Trie hardware steering hook paired with `kmod-npu-tun` XDP direct-TUN | Dynamic on `ZX279133` (scrubs to `IDLE` when off); **intentionally omitted on `ZX279132`** |
 | **`zfp-frag`** | Zone E2B (`11856..11867`, 12) | Unfragmented L3 stamp & hardware MTU check coordination | Enabled by default on `ZX279133` & `ZX279132` |
 | **`zfp-tun-class`** | Zone E2B (`11868..11879`, 12) | Optional all-port TCP TUN bypass hardware pre-classifier (`META3 BIT(27)`) | Off by default; follows `zfp-tun` when `tun_classify=1` |
@@ -74,6 +80,6 @@ ZWRT v4.0 (`next` mainline) delivers a three-layer lockless/ordered hardware acc
 
 Every PPU microcode addition, resize, or hot-switch **must complete all three lifecycle stages** (see [`../development/new-device-and-pr-guide.en.md`](../development/new-device-and-pr-guide.en.md)):
 
-1. **Register (Ledger Allocation & Zone Gate)**: Claim slots from the open pools above (`Zone E1 9324..10799` / `Zone E2A 11328..11799` / `Zone E2B 11880..12207`) before coding. Never hardcode unregistered `PC` addresses or place non-`13-bit CBR` targets into the frozen `Zone G 5748..8191` pool.
+1. **Register (Ledger Allocation & Zone Gate)**: Claim slots from the open pools above (`Zone E1 9368..10799` / `Zone E2A 11448..11799` / `Zone E2B 11880..12207`) before coding. Never hardcode unregistered `PC` addresses or place non-`13-bit CBR` targets into the frozen `Zone G 5748..8191` pool.
 2. **Arm (Static Asserts & Body-Before-Hook)**: Declare 4-word-aligned `ZFP_<MOD>_PC` / `ZFP_<MOD>_WORDS` macros with overlap/bounds `static_assert`s in `zx279133.h` / `zx279133-np.c`. At runtime under `np_ind_lock` and `PPU_CORE_AGCLK`, **write and `BIT(12)`-read-verify the high-address trampoline body first → verify the stock OEM anchor instruction (`-ESTALE` on mismatch) → atomically patch the low-address hook last**.
 3. **Scrub (Reverse Unhook, Drain & `100% IDLE` Wipe)**: Whenever hardware is absent or a feature is disabled at runtime, **atomically restore the stock OEM hook instruction first → `usleep_range(10, 20)` to drain in-flight micro-threads → scrub 100% of owned slots back to deterministic `IDLE` (`0x0018000000000040ULL`)**, verified via `zwrt-ppu-selftest --all` (`FAIL=0`).

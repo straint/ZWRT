@@ -16,6 +16,7 @@ FWH_WAIT_LOCK_FILE="${PRISM_FWH_WAIT_LOCK_FILE:-/var/lock/prism-fwheal-wait.lock
 FWH_RUN_LOCK_FILE="${PRISM_FWH_RUN_LOCK_FILE:-/var/lock/prism-fwheal-run.lock}"
 POSTUP_PID_FILE="${PRISM_POSTUP_PID_FILE:-$RUNTIME_DIR/postup.pid}"
 APPLIED_STATE_FILE="$RUNTIME_DIR/applied.state"
+TUNABLES_FILE="$RUNTIME_DIR/tunables.saved"
 FW4_NFT_DIR="${PRISM_FW4_NFT_DIR:-/usr/share/nftables.d/chain-pre}"
 FW4_INCLUDE_SCRIPT="/usr/libexec/prism/fw4-include.sh"
 MEM_TOOL="/usr/libexec/prism/prism-mem"
@@ -1057,6 +1058,29 @@ load_uci_cfg() {
 	UCI_CFG_LOADED=1
 }
 
+# System-wide values that Prism changes while it runs. Each line of
+# $TUNABLES_FILE is "<path> <value before Prism> <value set by Prism>".
+set_tunable() {
+	local path="$1" value="$2" old new
+	[ -w "$path" ] || return 0
+	old="$(cat "$path" 2>/dev/null)"
+	echo "$value" > "$path" 2>/dev/null || return 0
+	new="$(cat "$path" 2>/dev/null)"
+	[ "$old" != "$new" ] || return 0
+	grep -qsF "$path " "$TUNABLES_FILE" || printf '%s %s %s\n' "$path" "$old" "$new" >> "$TUNABLES_FILE"
+}
+
+# A value that somebody else changed after Prism set it is left alone.
+restore_tunables() {
+	local path old new
+	[ -f "$TUNABLES_FILE" ] || return 0
+	while read -r path old new; do
+		[ -w "$path" ] && [ "$(cat "$path" 2>/dev/null)" = "$new" ] || continue
+		echo "$old" > "$path" 2>/dev/null || true
+	done < "$TUNABLES_FILE"
+	rm -f "$TUNABLES_FILE"
+}
+
 ensure_xfrmi_dev_up() {
 	[ -n "$CFG_XFRMI_DEV" ] || return 0
 	if [ ! -d "/sys/class/net/$CFG_XFRMI_DEV" ] && [ -n "$CFG_XFRMI_IF_ID" ]; then
@@ -1064,7 +1088,7 @@ ensure_xfrmi_dev_up() {
 	fi
 	if [ -d "/sys/class/net/$CFG_XFRMI_DEV" ]; then
 		ip link set "$CFG_XFRMI_DEV" up 2>/dev/null || true
-		sysctl -w "net.ipv4.conf.${CFG_XFRMI_DEV}.rp_filter=0" >/dev/null 2>&1 || true
+		set_tunable "/proc/sys/net/ipv4/conf/$CFG_XFRMI_DEV/rp_filter" 0
 	fi
 	return 0
 }
@@ -3395,14 +3419,15 @@ build_and_apply_firewall() {
 	fi
 	sysctl -w "net.ipv4.conf.${CFG_TUN_DEV}.rp_filter=0" >/dev/null 2>&1 || true
 	if [ "$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || echo 0)" = "1" ]; then
-		sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
+		set_tunable /proc/sys/net/ipv4/conf/all/rp_filter 2
 	fi
-	sysctl -w net.core.rmem_max=2097152 net.core.wmem_max=2097152 >/dev/null 2>&1 || true
+	set_tunable /proc/sys/net/core/rmem_max 2097152
+	set_tunable /proc/sys/net/core/wmem_max 2097152
 	if [ "${CFG_NPU_OFFLOAD:-1}" = "1" ] && [ -d /sys/module/zx279133_ipsec/parameters ]; then
-		echo 1 > /sys/module/zx279133_ipsec/parameters/cached_arena 2>/dev/null || true
-		echo 150 > /sys/module/zx279133_ipsec/parameters/spin_us 2>/dev/null || true
-		echo 1 > /sys/module/zx279133_ipsec/parameters/coal_pkts 2>/dev/null || true
-		echo 1 > /sys/module/zx279133_ipsec/parameters/coal_ticks 2>/dev/null || true
+		set_tunable /sys/module/zx279133_ipsec/parameters/cached_arena 1
+		set_tunable /sys/module/zx279133_ipsec/parameters/spin_us 150
+		set_tunable /sys/module/zx279133_ipsec/parameters/coal_pkts 1
+		set_tunable /sys/module/zx279133_ipsec/parameters/coal_ticks 1
 	fi
 	ip route replace "${CFG_FAKE4:-198.18.0.0/15}" dev "$CFG_TUN_DEV" 2>/dev/null || true
 	del_ip_rules_by_pref "" "$RT_PREF"
@@ -3596,6 +3621,7 @@ teardown_dataplane_runtime() {
 		[ -n "$prev_tun" ] && [ -n "$prev_f6" ] && ip -6 route del "$prev_f6" dev "$prev_tun" 2>/dev/null || true
 		rm -f "$APPLIED_STATE_FILE"
 	fi
+	restore_tunables
 
 	ip route del "${CFG_FAKE4:-198.18.0.0/15}" dev "$CFG_TUN_DEV" 2>/dev/null || true
 	del_ip_rules_by_pref "" "$RT_PREF"
