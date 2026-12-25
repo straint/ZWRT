@@ -25,6 +25,60 @@ json_escape() {
 	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
 
+# Radio settings of single nodes for zmeshd.json, only the options that are set
+_zmesh_append_node_radio() {
+	local _sec="$1" _m _b _v _e
+	config_get _m "$_sec" al_mac
+	[ -n "$_m" ] || config_get _m "$_sec" node_id
+	case "$_m" in
+		*[!0-9A-Fa-f:]*) return 0 ;;
+		??:??:??:??:??:??) ;;
+		*) return 0 ;;
+	esac
+	for _b in 2g 5g 5gh 6g; do
+		_e=""
+		config_get _v "$_sec" "band_${_b}_channel"
+		[ "$_v" = "auto" ] && _v=0
+		case "$_v" in
+			""|*[!0-9]*|????*) ;;
+			*) _e="${_e}, \"channel\": \"$_v\"" ;;
+		esac
+		config_get _v "$_sec" "band_${_b}_htmode"
+		case "$_v" in
+			*[!A-Z0-9]*) ;;
+			HT[1-9]*|VHT[1-9]*|HE[1-9]*|EHT[1-9]*)
+				_e="${_e}, \"htmode\": \"$_v\"" ;;
+		esac
+		config_get _v "$_sec" "band_${_b}_txpower"
+		case "$_v" in
+			""|0|*[!0-9]*|???*) ;;
+			*) _e="${_e}, \"txpower\": \"$_v\"" ;;
+		esac
+		config_get _v "$_sec" "band_${_b}_power_level"
+		case "$_v" in
+			high|middle|low) _e="${_e}, \"power_level\": \"$_v\"" ;;
+		esac
+		config_get _v "$_sec" "band_${_b}_disabled"
+		[ "$_v" = "1" ] && _e="${_e}, \"disabled\": true"
+		[ -n "$_e" ] || continue
+		node_radio_json="${node_radio_json:+$node_radio_json, }{\"al_mac\": \"$_m\", \"band\": \"$_b\"$_e}"
+	done
+	return 0
+}
+
+node_radio_cfg_json() {
+	local node_radio_json="" _b _v
+
+	# Bands switched off for the whole mesh
+	for _b in 2g 5g; do
+		config_get _v global "band_${_b}_disabled"
+		[ "$_v" = "1" ] || continue
+		node_radio_json="${node_radio_json:+$node_radio_json, }{\"al_mac\": \"*\", \"band\": \"$_b\", \"disabled\": true}"
+	done
+	config_foreach _zmesh_append_node_radio node
+	printf '%s' "$node_radio_json"
+}
+
 generate_json_config() {
 	local role bridge ssid psk enc ubus_pass mod_dir profile_dir hook_dir
 	local smart_connect mlo_enable band_steering roam_11k roam_11v roam_11r
@@ -34,6 +88,7 @@ generate_json_config() {
 	local ssid_5g psk_5g enc_5g ssid_5gh psk_5gh enc_5gh
 	local essid_suffix hidden wifi5_compat beacon_interval zte_acd
 	local guest_enabled guest_ssid guest_key iot_enabled iot_ssid iot_key acl_mode
+	local backhaul_policy backhaul_channel mesh_id mesh_key
 
 	config_get role global role 'controller'
 	config_get bridge global bridge 'br-lan'
@@ -93,6 +148,26 @@ generate_json_config() {
 	[ -n "$iot_key" ] || config_get iot_key global iot_passphrase ''
 	[ "$iot_enabled" -eq 1 ] || iot_ssid=""
 	config_get acl_mode global acl_mode 'disabled'
+
+	# Not backhaul_mode: that one was 'auto' everywhere and did nothing
+	config_get backhaul_policy global backhaul_policy 'wired'
+	if [ "$backhaul_policy" != wired ] && [ ! -x /usr/libexec/zmesh-backhaul ]; then
+		logger -t zmeshd -p daemon.warn \
+			"backhaul_policy $backhaul_policy needs the package zmesh-backhaul, wired is used"
+		# The nodes would look for a mesh that is not there
+		backhaul_policy=wired
+	fi
+	config_get backhaul_channel global backhaul_channel '36'
+	case "$backhaul_channel" in ''|*[!0-9]*) backhaul_channel=36 ;; esac
+	config_get mesh_id global mesh_id 'ZMesh-11S-BACKHAUL'
+	config_get mesh_key global mesh_key ''
+	if [ "$backhaul_policy" != wired ] && [ "$role" != agent ] && [ "${#mesh_key}" -lt 8 ]; then
+		mesh_key=$(hexdump -vn 12 -e '1/1 "%02x"' /dev/urandom)
+		uci -q batch <<-EOT
+			set zmesh.global.mesh_key='$mesh_key'
+			commit zmesh
+		EOT
+	fi
 
 	local acl_macs_json="" acl_mac_count=0
 	_zmesh_append_acl() {
@@ -187,9 +262,14 @@ generate_json_config() {
   "iot_key": "$(json_escape "$iot_key")",
   "acl_mode": "$(json_escape "$acl_mode")",
   "acl_macs": [$acl_macs_json],
+  "backhaul_policy": "$(json_escape "$backhaul_policy")",
+  "backhaul_channel": $backhaul_channel,
+  "mesh_id": "$(json_escape "$mesh_id")",
+  "mesh_key": "$(json_escape "$mesh_key")",
   "mod_dir": "$(json_escape "$mod_dir")",
   "profile_dir": "$(json_escape "$profile_dir")",
-  "hook_dir": "$(json_escape "$hook_dir")"
+  "hook_dir": "$(json_escape "$hook_dir")",
+  "node_radio_cfg": [$(node_radio_cfg_json)]
 }
 EOF
 		chmod 600 "${CONF_JSON}.tmp.$$" 2>/dev/null || true
