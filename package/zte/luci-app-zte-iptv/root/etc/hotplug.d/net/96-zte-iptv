@@ -1,6 +1,42 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Keep secondary multicast VLAN bridge port non-learning across netifd device recreate / reload
+# Keep secondary multicast VLAN bridge port non-learning, the upstream VLANs
+# multicast router ports, and A+B hybrid br-lan state, across netifd device
+# recreate / reload
+
+# A+B hybrid: /etc/hotplug.d/net/40-zte-mcast re-enables br-lan
+# multicast_snooping whenever a PON VLAN device joins the bridge. Re-apply the
+# hybrid runtime state (snooping off, bridge VLANs, nft isolation) right after.
+if [ "$(uci -q get zte_iptv.main.enabled 2>/dev/null)" = "1" ] && \
+   [ "$(uci -q get zte_iptv.main.mode 2>/dev/null)" = "ipoe_bridge_hybrid" ]; then
+	[ -f /var/run/zte-iptv/hybrid-applying ] && exit 0
+	case "${ACTION:-}" in
+		add|move)
+			DEV="${DEVICENAME:-${INTERFACE:-}}"
+			[ -n "${DEV}" ] || exit 0
+			HYBRID_MATCH=0
+			HYBRID_LINKS="$(uci -q get zte_iptv.main._hybrid_links 2>/dev/null || true)"
+			HYBRID_PORTS="$(uci -q get zte_iptv.main.lan_ports 2>/dev/null || true)"
+			WAN_DEV="$(uci -q get zte_iptv.main.wan_dev 2>/dev/null || true)"
+			case "${WAN_DEV}" in ''|auto) WAN_DEV="" ;; esac
+			if [ -z "${WAN_DEV}" ] && [ -n "${HYBRID_LINKS}" ]; then
+				FIRST_LINK="${HYBRID_LINKS%% *}"
+				[ "${FIRST_LINK%.*}" != "${FIRST_LINK}" ] && WAN_DEV="${FIRST_LINK%.*}"
+			fi
+			[ -n "${WAN_DEV}" ] || WAN_DEV="pon"
+			case " ${HYBRID_LINKS} ${HYBRID_PORTS} " in
+				*" ${DEV} "*) HYBRID_MATCH=1 ;;
+			esac
+			case "${DEV}" in
+				"${WAN_DEV}"|"${WAN_DEV}".*) HYBRID_MATCH=1 ;;
+			esac
+			if [ "${HYBRID_MATCH}" -eq 1 ]; then
+				( sleep 1; /usr/sbin/zte-iptv-ctl hybrid-sync >/dev/null 2>&1 ) &
+			fi
+			;;
+	esac
+	exit 0
+fi
 
 [ "${ACTION:-}" = "add" ] || exit 0
 DEV="${DEVICENAME:-${INTERFACE:-}}"
@@ -11,8 +47,6 @@ DEV="${DEVICENAME:-${INTERFACE:-}}"
 
 MCAST_VLAN="$(uci -q get zte_iptv.main.mcast_vlan 2>/dev/null || true)"
 VLAN_ID="$(uci -q get zte_iptv.main.vlan_id 2>/dev/null || true)"
-BRIDGE_SNOOP="$(uci -q get zte_iptv.main.bridge_igmp_snooping 2>/dev/null || echo 0)"
-[ "$BRIDGE_SNOOP" = "1" ] || BRIDGE_SNOOP=0
 
 WAN_DEV="$(uci -q get network.zte_iptv_wan_dev.name 2>/dev/null || true)"
 MCAST_DEV="$(uci -q get network.zte_iptv_mcast_dev.name 2>/dev/null || true)"
@@ -22,7 +56,7 @@ IS_WAN=0
 if [ -n "$MCAST_VLAN" ] && [ "$MCAST_VLAN" != "$VLAN_ID" ] && [ -n "$MCAST_DEV" ] && [ "$DEV" = "$MCAST_DEV" ]; then
 	IS_MCAST=1
 fi
-if [ "$BRIDGE_SNOOP" = "1" ] && [ -n "$WAN_DEV" ] && [ "$DEV" = "$WAN_DEV" ]; then
+if [ -n "$WAN_DEV" ] && [ "$DEV" = "$WAN_DEV" ]; then
 	IS_WAN=1
 fi
 [ "$IS_MCAST" -eq 1 ] || [ "$IS_WAN" -eq 1 ] || exit 0
@@ -42,10 +76,8 @@ fi
 			command -v bridge >/dev/null 2>&1 && \
 				bridge link set dev "$DEV" learning off flood off 2>/dev/null || true
 		fi
-		if [ "$BRIDGE_SNOOP" = "1" ]; then
-			[ -w "/sys/class/net/br-iptv/brif/$DEV/multicast_router" ] && \
-				echo 2 > "/sys/class/net/br-iptv/brif/$DEV/multicast_router" 2>/dev/null || true
-		fi
+		[ -w "/sys/class/net/br-iptv/brif/$DEV/multicast_router" ] && \
+			echo 2 > "/sys/class/net/br-iptv/brif/$DEV/multicast_router" 2>/dev/null || true
 	fi
 ) >/dev/null 2>&1 &
 

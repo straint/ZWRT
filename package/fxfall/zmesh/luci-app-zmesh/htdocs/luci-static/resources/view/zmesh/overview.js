@@ -31,6 +31,10 @@ return view.extend({
 			return _('Auto-avoided: closed-source mtwifi lacks FT-SAE key-holder sync');
 		if (r === 'encryption_open')
 			return _('Open Wi-Fi requires no 802.11r FT key exchange');
+		if (r === 'forced_on_zte')
+			return _('On, stock ZTE nodes included');
+		if (r === 'forced_on_zte_no_sae')
+			return _('On, but not on stock ZTE nodes: they only work with WPA2 encryption');
 		if (r.indexOf('forced_on_with_hetero:') === 0)
 			return _('Forced ON while heterogeneous node present') + ' (' + r.slice(22) + ')';
 		if (r.indexOf('hetero_proto:') === 0)
@@ -813,11 +817,11 @@ return view.extend({
 			(d.sched_mute_all || d.sched_mute_guest || d.sched_mute_led || d.guest_remaining_sec > 0) ? E('div', { 'class': 'zmesh-banner zmesh-banner-warn' }, [
 				E('span', {},
 					d.sched_mute_all ?
-						_('Scheduled Quiet Hours active: fronthaul Wi-Fi across the mesh is sleeping on schedule (802.11s/WDS/wired backhaul remains online and will auto-resume).') :
+						_('Wi-Fi is off by schedule and comes back by itself. Wired connections and the backhaul keep working.') :
 						(d.sched_mute_guest ?
-							_('Guest Wi-Fi Quiet Hours active: Guest Wi-Fi broadcasting is paused.') :
+							_('Guest Wi-Fi is off by schedule and comes back by itself.') :
 							(d.sched_mute_led ?
-								_('Scheduled Night LED Off active: LEDs on all capable mesh nodes are turned off on schedule.') :
+								_('LEDs are off by schedule and come back by themselves.') :
 								(_('Guest Wi-Fi timer active; auto-off in ~') + Math.ceil(d.guest_remaining_sec / 60) + (' ' + _('min.'))))))
 			]) : '',
 
@@ -904,7 +908,7 @@ return view.extend({
 						E('div', { 'class': 'zmesh-stat-v' }, [
 							(d.smart_connect === false && d.ssid_5g && d.ssid_5g !== d.ssid) ?
 							((d.ssid || '-') + ' / ' + d.ssid_5g + (d.ssid_5gh ? (' / ' + d.ssid_5gh) : '')) :
-							((d.ssid || '-') + (d.mlo_enable ? ' · MLO' : '') + (d.iot_enabled ? ' + IoT' : '')) ])
+							((d.ssid || '-') + (d.iot_enabled ? ' + IoT' : '')) ])
 					]),
 					E('div', { 'class': 'zmesh-stat' }, [
 						E('div', { 'class': 'zmesh-stat-k' }, _('Online Nodes')),

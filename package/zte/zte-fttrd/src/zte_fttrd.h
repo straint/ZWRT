@@ -13,6 +13,13 @@
 #define UX3326S_CAL_SIZE	5744	/* bob_ux3326s.bin, last 4 bytes IEEE CRC32 LE */
 #define UX3326_CAL_MAX		UX3326S_CAL_SIZE
 #define FTTR_ONU_STALE_SEC	30LL
+/* A slave in service without light: this many looks, FTTR_LOS_SCAN_MS apart,
+ * with LOSi or LOFi set and nothing received in between (stock: 5 scans)
+ */
+#define FTTR_LOS_SCANS		5U
+#define FTTR_LOS_SCAN_MS	1000
+#define FTTR_DARK_SEC		5LL	/* no counted burst for this long: no light */
+#define FTTR_GASP_SEC		2LL	/* last answer at most this long after the dying gasp */
 #define FTTR_ONU_RANGING_SEC	10LL	/* G.984.3 TO1: ONU falls back to O3 after 10 s in O4 */
 #define FTTR_OMCI_RETRY_SEC	6LL	/* doubled after every attempt */
 #define FTTR_OMCI_MAX_TRIES	5U
@@ -44,8 +51,9 @@
 #define FTTR_T3_RANGED		0x11U
 #define FTTR_T3_PRERANGED_LEGACY	0x28U
 #define FTTR_T3_RANGED_LEGACY	0x20U
-/* The native 1.244G receiver (G7615V2) locks with a longer one, both before and
- * after ranging. With guard time and delimiter it still fits FTTR_BURST_GAP.
+/* The native 1.244G receiver with its older setup (G7615V2) locks with a longer
+ * one, both before and after ranging; with the stock setup it has the pair
+ * above. With guard time and delimiter it still fits FTTR_BURST_GAP.
  */
 #define FTTR_T3_NATIVE		0x77U
 /*
@@ -244,7 +252,6 @@ enum fttr_lease_state {
 #define ZX201_REG_GPON_INIT_DONE	0x030035U /* gpon_initial_done */
 #define ZX201_REG_GREG_XGPON_SEL	0x03004aU /* BIT11=oversampling_sel, BIT10=gpon_sym_sel */
 #define ZX201_REG_ROGUE_CFG0		0x030055U /* greg_rogue_cfg0 */
-#define ZX201_REG_ROGUE_RESULT		0x030058U /* greg_rogue_result */
 #define ZX201_REG_GIANT_FRAME_EN	0x030064U /* giant_frame_en */
 #define ZX201_REG_OPT_CTRL_CFG		0x030065U /* opt_ctrl_cfg: BIT3=tdm_opt_sel, BIT2=opt_txdis_pol, BIT1=opt_larst_pol, BIT0=opt_rssi_pol */
 #define ZX201_REG_URX_IND_CMD		0x030205U /* urx_ind_cmd: [28]=rw(0=WR,1=RD),[27:20]=mem_id,[19:0]=addr */
@@ -273,13 +280,16 @@ enum fttr_lease_state {
 #define ZX201_URX_INFO_GEM_BYTES	0x10U	/* 5-byte GEM headers included */
 #define ZX201_URX_MEM_TCONT_STAT	0x1U	/* urx_tcont_stat_pl/idle: Alloc-ID * 2 (+1) */
 #define ZX201_URX_MEM_DBRU		0x2U	/* urx_dbru_info, indexed by Alloc-ID */
+#define ZX201_URX_ALARM_LOSI		(1U << 0)	/* no burst from this ONU */
+#define ZX201_URX_ALARM_LOFI		(1U << 1)	/* no delimiter */
 #define ZX201_URX_ALARM_DOWI		(1U << 2)
 #define ZX201_REG_DTX_IND_CMD		0x030405U /* dtx_ind_cmd, same layout as urx_ind_cmd */
 #define ZX201_REG_DTX_IND_STA		0x030406U
 #define ZX201_REG_DTX_IND_DATA0		0x030407U
 #define ZX201_DTX_MEM_ONU		0x3U	/* per ONU: GEM frames, payload bytes */
 #define ZX201_REG_URX_TRDIS		0x030220U /* logic distance: [31:16]=bytes, [3:0]=frames */
-#define ZX201_REG_URX_RXCFG		0x030221U /* rxcfg: BIT7=rx_bit_order_cfg */
+#define ZX201_REG_URX_RXCFG		0x030221U /* rxcfg: BIT8=dyinggasp_hardware, BIT7=rx_bit_order_cfg */
+#define ZX201_REG_URX_GASP		0x030238U /* dying_gasp_reg0: bit = ONU-ID, write 1 to clear */
 #define ZX201_REG_URX_ALARMCFG		0x030222U /* alarmcfg: [10:8]=sd_th, [7:4]=sf_th, [3:0]=lof_th */
 #define ZX201_REG_URX_DEL_CFG0		0x030223U /* delcfg (mod=5 raw=0x1088c) */
 #define ZX201_REG_URX_DEL_CFG1		0x03020cU /* delcfg1: delerr1 */
@@ -294,6 +304,7 @@ enum fttr_lease_state {
 #define ZX201_REG_UPPPFDT5		0x03022bU /* GPON GURX PLOAMu info2: [4:0]=ind */
 #define ZX201_REG_UPPPFDTS		0x03022cU /* GPON GURX PLOAMu FIFO status/ack: BIT0=updts */
 #define ZX201_REG_RSSI_TRIG		0x03022dU /* pon_power (mod=5 raw=0x108b4) */
+#define ZX201_REG_URX_HUNT_TIME		0x03021bU /* urxr2urc_hunt_time: setidle_use_en, sn_delwin_en, eop_pre_time */
 #define ZX201_REG_URX_PLM_CRC_FIL_EN	0x03022fU /* plm_crc_fil_en: BIT0 drops CRC-error PLOAMu from FIFO */
 #define ZX201_REG_PLOAMU_ERR		0x030233U /* plm_crc_err_cnt */
 #define ZX201_REG_PLOAMU_OK		0x030234U /* plm_crc_ok_cnt */
@@ -444,6 +455,13 @@ enum fttr_auth_state {
 	FTTR_AUTH_REJECTED,
 };
 
+/* Why an offline slave went offline, if its light went away */
+enum fttr_offline_why {
+	FTTR_OFFLINE_OTHER = 0,
+	FTTR_OFFLINE_SILENT,
+	FTTR_OFFLINE_POWER,	/* it had sent a dying gasp */
+};
+
 struct fttr_uni_port {
 	bool link_up;
 	uint32_t speed_mbps;
@@ -454,9 +472,9 @@ struct fttr_uni_port {
 /*
  * Counters since the previous read. The hardware clears them when they are
  * read. up_gem_ocg and up_gem_ogsl are 16 bits wide and wrap without notice.
- * So do the burst counts, after about 8 s of one burst per frame, unless the
- * hardware DBA watchdog reads them in between. up_gem_bytes includes the
- * 5-byte header of every GEM frame or fragment, down_payload_bytes does not.
+ * The burst counts do so after about 8 s of one burst per frame, but the poll
+ * reads them in between. up_gem_bytes includes the 5-byte header of every GEM
+ * frame or fragment, down_payload_bytes does not.
  */
 struct zx201_onu_stats {
 	uint32_t up_ploam_valid;
@@ -581,12 +599,18 @@ struct fttr_onu {
 	uint32_t auth_rejects;
 	int64_t auth_retry_mono;
 	/* Bursts the receiver counted for this ONU-ID (URX onu_info word 0x0c,
-	 * clear on read), for the hardware DBA watchdog
+	 * clear on read), for the hardware DBA watchdog and the loss of light
 	 */
 	bool burst_valid;	/* the last poll read it */
 	uint32_t burst_det_pend;	/* read since the last poll */
 	uint32_t burst_det_delta;	/* last poll */
 	uint32_t burst_det_o5;	/* since O5 */
+	int64_t burst_seen_mono;	/* last poll with a burst, or O5 entry */
+	bool los_armed;		/* its alarm word was seen clear since O5 and laser on */
+	uint8_t los_scans;	/* looks in a row without light, see zx201_olt_los_tick() */
+	int64_t los_mono;	/* the first of them */
+	int64_t gasp_mono;	/* dying gasp in this O5, 0 = none */
+	uint8_t offline_why;	/* enum fttr_offline_why */
 	/* Read by the poll since the last onu_stats call */
 	uint64_t stats_burst_det;
 	uint64_t stats_burst_lost;
@@ -648,7 +672,10 @@ struct ux3326_ctx {
 	int i2c_bus;
 	bool cal_loaded;
 	bool calibrated;
-	int last_lut_idx;
+	int last_lut_idx;	/* entry of the temperature tables in use, -1 = none */
+	uint8_t lut_mask;	/* UX3326 tables in use, by index in ux3326_luts[] */
+	bool lut_logged;
+	int64_t lut_ms;		/* when it was last changed */
 	uint32_t poll_seq;
 	uint32_t cal_crc32;
 	uint8_t cal_buf[UX3326_CAL_MAX];
@@ -683,7 +710,6 @@ struct fttr_cfg {
 	bool hairpin;
 	bool hw_upstream;
 	uint8_t mcast_unicast;	/* enum fttr_mc_uc_mode */
-	bool rogue_detect;
 	uint8_t drift_mode;	/* enum fttr_drift_mode */
 	uint8_t drift_limit;	/* stock drift_control_limit */
 	uint16_t drift_interval_ms;	/* stock drift_control_interval */
@@ -713,9 +739,9 @@ struct fttr_cfg {
 	bool onu_optical_fix;	/* correct ANI-G levels of vendors known to send dBuW (default on) */
 };
 
-/* Setup of the 2x receiver, see zx201_urx_apply_rate() */
+/* Setup of the receiver, see zx201_urx_apply_rate() and zx201_urx_apply_native() */
 enum fttr_urx_profile {
-	FTTR_URX_AUTO = 0,	/* in cfg: stock; in effect: not a 2x receiver */
+	FTTR_URX_AUTO = 0,	/* in cfg: stock, native receiver: board default; in effect: native receiver with the older values */
 	FTTR_URX_LEGACY,
 	FTTR_URX_STOCK,
 };
@@ -788,8 +814,6 @@ struct fttr_ctx {
 	uint8_t host_mac[6];
 	bool hw_ready;
 	bool laser_on;
-	bool rogue_alarm;
-	int rogue_slot;
 	bool sysfs_synced;
 	uint32_t last_onu_mask;
 	bool last_hairpin;
@@ -803,6 +827,7 @@ struct fttr_ctx {
 	uint8_t dba_fail_streak;	/* static DBA: consecutive BWmap commit failures */
 	int64_t dba_recover_mono;	/* static DBA: last DBA-only recovery attempt */
 	bool urx_2x;		/* 1.244G upstream received with 2x oversampling */
+	bool native_stock;	/* board whose native receiver was tested with the stock setup */
 	bool bip_watch_valid;
 	uint32_t bip_watch_prev;
 	uint32_t bip_watch_prev_sop;
@@ -965,6 +990,8 @@ void zx201_olt_open_service(struct fttr_ctx *ctx, struct fttr_onu *o);
 void zx201_olt_auth_policy_changed(struct fttr_ctx *ctx);
 int zx201_olt_reauth(struct fttr_ctx *ctx, int onu_id);
 void zx201_olt_drift_tick(struct fttr_ctx *ctx);
+const char *zx201_native_profile(const struct fttr_ctx *ctx);
+void zx201_olt_los_tick(struct fttr_ctx *ctx);
 int zx201_olt_eqd_nudge(struct fttr_ctx *ctx, int onu_id, int bits);
 const char *zx201_dba_reason_name(uint8_t reason);
 const char *zx201_dba_reg_name(unsigned int i);
