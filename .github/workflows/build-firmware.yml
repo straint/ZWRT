@@ -79,7 +79,7 @@ on:
         required: false
         default: ''
       enable_ccache:
-        description: 'Enable CCache + dl/ cache to speed up rebuilds'
+        description: 'Enable precompiled toolchain + CCache + dl/ caches to speed up rebuilds'
         type: boolean
         required: false
         default: true
@@ -226,16 +226,6 @@ jobs:
             zwrt-dl-${{ matrix.target }}-${{ matrix.subtarget }}-
             zwrt-dl-
 
-      - name: Restore CCache
-        id: restore-ccache
-        if: ${{ inputs.enable_ccache }}
-        uses: actions/cache/restore@v6
-        with:
-          path: .ccache
-          key: zwrt-ccache-${{ matrix.target }}-${{ matrix.subtarget }}-${{ github.sha }}
-          restore-keys: |
-            zwrt-ccache-${{ matrix.target }}-${{ matrix.subtarget }}-
-
       - name: Hand over workspace ownership to actions
         run: |
           # GitHub-hosted runners keep /home/runner at 0750 (runner:docker);
@@ -266,6 +256,7 @@ jobs:
           ' _ "$GITHUB_WORKSPACE"
 
       - name: Generate .config and run make defconfig (as actions@ubuntu)
+        id: defconfig
         env:
           JOB_TARGET: ${{ matrix.target }}
           JOB_SUBTARGET: ${{ matrix.subtarget }}
@@ -300,6 +291,90 @@ jobs:
               grep -E "^CONFIG_(TARGET_|KERNEL_BUILD_|CCACHE)" .config | head -n 60
             ' _ "$GITHUB_WORKSPACE"
 
+      - name: Compute toolchain cache key
+        id: toolchain-key
+        if: ${{ inputs.enable_ccache }}
+        env:
+          JOB_TARGET: ${{ matrix.target }}
+          JOB_SUBTARGET: ${{ matrix.subtarget }}
+        run: |
+          python3 .github/scripts/zwrt-build-plan.py toolchain-key \
+            --target "$JOB_TARGET" \
+            --subtarget "$JOB_SUBTARGET" \
+            --config .config \
+            --github-output "$GITHUB_OUTPUT"
+          mkdir -p "$GITHUB_WORKSPACE/staging_dir" "$GITHUB_WORKSPACE/.ccache"
+          sudo chown -R "$(id -un):$(id -gn)" "$GITHUB_WORKSPACE/staging_dir" "$GITHUB_WORKSPACE/.ccache"
+
+      - name: Restore precompiled toolchain cache
+        id: restore-toolchain
+        if: ${{ inputs.enable_ccache }}
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/toolchain-*
+          key: ${{ steps.toolchain-key.outputs.key }}
+
+      - name: Restore CCache
+        id: restore-ccache
+        if: ${{ inputs.enable_ccache }}
+        uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: zwrt-ccache-v2-${{ matrix.target }}-${{ matrix.subtarget }}-${{ steps.toolchain-key.outputs.hash }}-${{ github.sha }}
+          restore-keys: |
+            zwrt-ccache-v2-${{ matrix.target }}-${{ matrix.subtarget }}-${{ steps.toolchain-key.outputs.hash }}-
+
+      - name: Finalize restored toolchain & CCache state
+        id: toolchain-state
+        if: ${{ inputs.enable_ccache }}
+        env:
+          CACHE_HIT: ${{ steps.restore-toolchain.outputs.cache-hit }}
+          TOOLS_STAMP: ${{ steps.toolchain-key.outputs.tools_stamp }}
+          TOOLCHAIN_STAMP: ${{ steps.toolchain-key.outputs.toolchain_stamp }}
+          TOOLCHAIN_DIR: ${{ steps.toolchain-key.outputs.toolchain_dir }}
+          CCACHE_MAXSIZE: 4G
+        run: |
+          sudo chown -R actions:actions "$GITHUB_WORKSPACE/staging_dir" "$GITHUB_WORKSPACE/.ccache"
+          sudo -u actions -H env \
+            CCACHE_DIR="$GITHUB_WORKSPACE/.ccache" \
+            CCACHE_MAXSIZE="$CCACHE_MAXSIZE" \
+            bash -euo pipefail -c '
+              CCACHE_BIN="$1/staging_dir/host/bin/ccache"
+              [ -x "$CCACHE_BIN" ] || CCACHE_BIN=ccache
+              "$CCACHE_BIN" -M "$CCACHE_MAXSIZE" >/dev/null || true
+              "$CCACHE_BIN" -z >/dev/null || true
+            ' _ "$GITHUB_WORKSPACE"
+
+          if [ "$CACHE_HIT" = "true" ] \
+            && [ -f "$TOOLS_STAMP" ] \
+            && [ -f "$TOOLCHAIN_STAMP" ] \
+            && [ -f "$TOOLCHAIN_DIR/stamp/.gcc_final_installed" ] \
+            && [ -f "$TOOLCHAIN_DIR/info.mk" ]; then
+            sudo -u actions -H env \
+              TOOLS_STAMP="$TOOLS_STAMP" \
+              TOOLCHAIN_STAMP="$TOOLCHAIN_STAMP" \
+              TOOLCHAIN_DIR="$TOOLCHAIN_DIR" \
+              bash -euo pipefail -c '
+                cd "$1"
+                mkdir -p build_dir/host/stamp
+                # Refresh stamp mtimes in dependency order so OpenWrt scripts/timestamp.pl
+                # treats restored host tools & toolchain as newer than checked-out sources.
+                touch -c staging_dir/host/.prereq-build staging_dir/host/.prepared
+                find staging_dir/host/stamp -maxdepth 1 -type f -exec touch {} +
+                touch "$TOOLS_STAMP"
+                touch -c "$TOOLCHAIN_DIR/info.mk"
+                find "$TOOLCHAIN_DIR/stamp" -maxdepth 1 -type f ! -name .toolchain_compile -exec touch {} +
+                touch "$TOOLCHAIN_STAMP"
+              ' _ "$GITHUB_WORKSPACE"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "[OK] Restored precompiled host tools & toolchain; skipping tools/toolchain compile."
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "[INFO] Precompiled toolchain cache miss (or incomplete); will build and cache tools & toolchain."
+          fi
+
       - name: Prepare optional SR7420 external boot blobs
         id: sr7420
         if: ${{ matrix.has_sr7420 }}
@@ -333,24 +408,75 @@ jobs:
             find dl -maxdepth 1 -type f -size -1024c -exec ls -l {} \;
           ' _ "$GITHUB_WORKSPACE"
 
+      - name: Build tools & toolchain (on cache miss)
+        id: build-toolchain
+        if: ${{ inputs.enable_ccache && steps.toolchain-state.outputs.ready != 'true' }}
+        env:
+          TOOLS_STAMP: ${{ steps.toolchain-key.outputs.tools_stamp }}
+          TOOLCHAIN_STAMP: ${{ steps.toolchain-key.outputs.toolchain_stamp }}
+          TOOLCHAIN_DIR: ${{ steps.toolchain-key.outputs.toolchain_dir }}
+          CCACHE_MAXSIZE: 4G
+          CCACHE_COMPILERCHECK: content
+          CCACHE_SLOPPINESS: include_file_ctime,include_file_mtime,time_macros
+        run: |
+          sudo -u actions -H env \
+            TOOLS_STAMP="$TOOLS_STAMP" \
+            TOOLCHAIN_STAMP="$TOOLCHAIN_STAMP" \
+            TOOLCHAIN_DIR="$TOOLCHAIN_DIR" \
+            CCACHE_DIR="$GITHUB_WORKSPACE/.ccache" \
+            CCACHE_MAXSIZE="$CCACHE_MAXSIZE" \
+            CCACHE_COMPILERCHECK="$CCACHE_COMPILERCHECK" \
+            CCACHE_SLOPPINESS="$CCACHE_SLOPPINESS" \
+            bash -euo pipefail -c '
+              cd "$1"
+              echo "Building host tools & cross-toolchain as $(whoami)@$(hostname) with $(nproc) threads"
+              if ! make -j"$(nproc)" "$TOOLCHAIN_STAMP"; then
+                echo "::warning::Parallel toolchain build failed; re-running with -j1 V=s for diagnostics..."
+                make -j1 V=s "$TOOLCHAIN_STAMP"
+              fi
+              test -f "$TOOLS_STAMP"
+              test -f "$TOOLCHAIN_STAMP"
+              test -f "$TOOLCHAIN_DIR/stamp/.gcc_final_installed"
+            ' _ "$GITHUB_WORKSPACE"
+          sudo chown -R "$(id -un):$(id -gn)" "$GITHUB_WORKSPACE/staging_dir/host" "$TOOLCHAIN_DIR"
+
+      - name: Save precompiled toolchain cache
+        if: ${{ inputs.enable_ccache && steps.toolchain-state.outputs.ready != 'true' && steps.build-toolchain.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/toolchain-*
+          key: ${{ steps.toolchain-key.outputs.key }}
+
+      - name: Restore toolchain ownership to actions
+        if: ${{ always() && inputs.enable_ccache && steps.toolchain-state.outputs.ready != 'true' }}
+        run: |
+          if [ -d "$GITHUB_WORKSPACE/staging_dir" ]; then
+            sudo chown -R actions:actions "$GITHUB_WORKSPACE/staging_dir"
+          fi
+
       - name: Compile firmware (as actions@ubuntu)
         env:
           SR7420_UBOOT_BIN: ${{ steps.sr7420.outputs.uboot_bin || '' }}
           SR7420_HEADER_BIN: ${{ steps.sr7420.outputs.header_bin || '' }}
           INPUT_ENABLE_CCACHE: ${{ inputs.enable_ccache }}
-          CCACHE_MAXSIZE: 6G
+          CCACHE_MAXSIZE: 4G
+          CCACHE_COMPILERCHECK: content
+          CCACHE_SLOPPINESS: include_file_ctime,include_file_mtime,time_macros
         run: |
           sudo -u actions -H env \
             SR7420_UBOOT_BIN="$SR7420_UBOOT_BIN" \
             SR7420_HEADER_BIN="$SR7420_HEADER_BIN" \
             INPUT_ENABLE_CCACHE="$INPUT_ENABLE_CCACHE" \
             CCACHE_MAXSIZE="$CCACHE_MAXSIZE" \
+            CCACHE_COMPILERCHECK="$CCACHE_COMPILERCHECK" \
+            CCACHE_SLOPPINESS="$CCACHE_SLOPPINESS" \
             bash -euo pipefail -c '
               cd "$1"
               if [ "$INPUT_ENABLE_CCACHE" = "true" ]; then
                 export CCACHE_DIR="$1/.ccache"
-                ccache -M "$CCACHE_MAXSIZE" >/dev/null || true
-                ccache -z >/dev/null || true
               fi
               echo "Compiling as $(whoami)@$(hostname) with $(nproc) threads"
               MAKE_EXTRA=()
@@ -368,9 +494,11 @@ jobs:
         run: |
           if [ -d "$GITHUB_WORKSPACE/.ccache" ]; then
             echo "=== CCache statistics ==="
-            sudo -u actions -H env CCACHE_DIR="$GITHUB_WORKSPACE/.ccache" ccache -s || true
+            CCACHE_BIN="$GITHUB_WORKSPACE/staging_dir/host/bin/ccache"
+            [ -x "$CCACHE_BIN" ] || CCACHE_BIN=ccache
+            sudo -u actions -H env CCACHE_DIR="$GITHUB_WORKSPACE/.ccache" "$CCACHE_BIN" -s || true
             echo "=== Cache directory sizes ==="
-            du -sh "$GITHUB_WORKSPACE/dl" "$GITHUB_WORKSPACE/.ccache" 2>/dev/null || true
+            du -sh "$GITHUB_WORKSPACE/dl" "$GITHUB_WORKSPACE/.ccache" "$GITHUB_WORKSPACE/staging_dir/host" "$GITHUB_WORKSPACE"/staging_dir/toolchain-* 2>/dev/null || true
           fi
 
       - name: Collect firmware images and checksums (as actions@ubuntu)
