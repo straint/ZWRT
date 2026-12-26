@@ -14,8 +14,10 @@ import dataclasses
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -496,6 +498,204 @@ def cmd_gen_config(args: argparse.Namespace) -> int:
     return 0
 
 
+TOOLCHAIN_CACHE_VERSION = "v1"
+TOOLCHAIN_CONFIG_RE = re.compile(
+    r"^CONFIG_("
+    r"ARCH|ARCH_64BIT|64BIT|CPU_TYPE|TARGET_OPTIMIZATION|TARGET_SUFFIX|"
+    r"HAS_SPE_FPU|SOFT_FLOAT|USES_MINOR|"
+    r"GCC_.*|BINUTILS_.*|LIBC|LIBC_.*|USE_MUSL|USE_GLIBC|MUSL_.*|"
+    r"TOOLCHAIN_.*|EXTERNAL_TOOLCHAIN|NATIVE_TOOLCHAIN|"
+    r"GDB|GDB_.*|NASM|INSTALL_GFORTRAN|INSTALL_GCCGO|"
+    r"SSP_SUPPORT|SJLJ_EXCEPTIONS|"
+    r"EXTRA_TARGET_ARCH.*|EXTRA_GCC_.*|EXTRA_BINUTILS_.*|"
+    r"CCACHE|SDK|BUILD_ALL_HOST_TOOLS|BUILDBOT|DWARVES|EFI_IMAGES|"
+    r"USE_LLVM_BUILD|USE_MOLD|USE_SPARSE|TOOLS_.*|"
+    r"TARGET_INITRAMFS_COMPRESSION_(BZIP2|LZ4|LZO)|"
+    r"BRCMSMAC_USE_FW_FROM_WL|PACKAGE_kmod-b43|"
+    r"PKG_CC_STACKPROTECTOR_.*|PKG_FORTIFY_SOURCE_.*|PKG_RELRO_.*|"
+    r"KERNEL_GIT_.*|EXTERNAL_KERNEL_TREE|"
+    r"arm|mips|mipsel|mips64|mips64el|MIPS64_ABI.*|arc|powerpc64|sparc"
+    r")="
+)
+
+
+def _cmd_first_line(cmd: list[str]) -> str:
+    try:
+        res = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        out = (res.stdout or res.stderr or "").strip()
+        return out.splitlines()[0].strip() if out else ""
+    except OSError:
+        return ""
+
+
+def _detect_host_abi() -> tuple[str, dict[str, str]]:
+    os_id = "linux"
+    version_id = "unknown"
+    os_release = Path("/etc/os-release")
+    if os_release.is_file():
+        for raw in os_release.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if "=" not in raw:
+                continue
+            k, v = raw.split("=", 1)
+            v = v.strip().strip('"')
+            if k == "ID" and v:
+                os_id = v
+            elif k == "VERSION_ID" and v:
+                version_id = v
+    arch = platform.machine() or "unknown"
+    gcc_ver = _cmd_first_line(["gcc", "-dumpfullversion", "-dumpversion"]) or _cmd_first_line(["gcc", "--version"])
+    ldd_ver = _cmd_first_line(["ldd", "--version"])
+    os_tag = _sanitize_id(f"{os_id}-{version_id}-{arch}")
+    return os_tag, {
+        "os_id": os_id,
+        "version_id": version_id,
+        "arch": arch,
+        "gcc": gcc_ver,
+        "ldd": ldd_ver,
+    }
+
+
+def _update_hash_path(h: "hashlib._Hash", root: Path, path: Path) -> None:
+    rel = path.relative_to(root).as_posix()
+    if path.is_symlink():
+        h.update(f"L:{rel}\0{os.readlink(path)}\n".encode("utf-8"))
+        return
+    if not path.is_file():
+        return
+    h.update(f"F:{rel}\0".encode("utf-8"))
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    h.update(b"\n")
+
+
+def _resolve_openwrt_stamps(root: Path) -> tuple[str, str, str]:
+    snippet = (
+        "print-zwrt-stamps:\n"
+        '\t@printf "tools_stamp=%s\\n" "$(tools/stamp-compile)"\n'
+        '\t@printf "toolchain_stamp=%s\\n" "$(toolchain/stamp-compile)"\n'
+        '\t@printf "toolchain_dir=%s\\n" "$(TOOLCHAIN_DIR)"\n'
+    )
+    res = subprocess.run(
+        [
+            "make",
+            "--no-print-directory",
+            "-r",
+            "-s",
+            "OPENWRT_BUILD=1",
+            "-f",
+            "Makefile",
+            "-f",
+            "-",
+            "print-zwrt-stamps",
+        ],
+        cwd=str(root),
+        input=snippet,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Failed to resolve OpenWrt toolchain stamps (rc={res.returncode}): {res.stderr.strip()}"
+        )
+    parsed: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            parsed[k.strip()] = v.strip()
+    tools_stamp = parsed.get("tools_stamp", "")
+    toolchain_stamp = parsed.get("toolchain_stamp", "")
+    toolchain_dir = parsed.get("toolchain_dir", "")
+    if not (tools_stamp and toolchain_stamp and toolchain_dir):
+        raise RuntimeError(f"Incomplete OpenWrt stamp output: {res.stdout!r}")
+    return tools_stamp, toolchain_stamp, toolchain_dir
+
+
+def cmd_toolchain_key(args: argparse.Namespace) -> int:
+    root = ROOT.resolve()
+    cfg_path = Path(args.config)
+    if not cfg_path.is_file():
+        print(f"[ERROR] .config not found: {cfg_path}", file=sys.stderr)
+        return 1
+
+    tools_stamp = args.tools_stamp
+    toolchain_stamp = args.toolchain_stamp
+    toolchain_dir = args.toolchain_dir
+    if not (tools_stamp and toolchain_stamp and toolchain_dir):
+        try:
+            r_tools, r_tc, r_dir = _resolve_openwrt_stamps(root)
+        except RuntimeError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
+        tools_stamp = tools_stamp or r_tools
+        toolchain_stamp = toolchain_stamp or r_tc
+        toolchain_dir = toolchain_dir or r_dir
+
+    os_tag, host_abi = _detect_host_abi()
+    h = hashlib.sha256()
+    h.update(f"schema={TOOLCHAIN_CACHE_VERSION}\n".encode("utf-8"))
+    h.update(f"target={args.target}/{args.subtarget}\n".encode("utf-8"))
+    h.update(f"workspace={root}\n".encode("utf-8"))
+    for k, v in sorted(host_abi.items()):
+        h.update(f"host.{k}={v}\n".encode("utf-8"))
+
+    h.update(f"tools_stamp={Path(tools_stamp).name}\n".encode("utf-8"))
+    h.update(f"toolchain_dir={Path(toolchain_dir).name}\n".encode("utf-8"))
+
+    # Hash repository files that affect tools/ and toolchain/ builds (not board DTS/patches/packages).
+    single_files = [
+        root / "Makefile",
+        root / "rules.mk",
+        root / "target" / "linux" / args.target / "Makefile",
+        root / "target" / "linux" / args.target / args.subtarget / "target.mk",
+    ]
+    for path in single_files:
+        if path.exists() or path.is_symlink():
+            _update_hash_path(h, root, path)
+
+    generic_dir = root / "target" / "linux" / "generic"
+    if generic_dir.is_dir():
+        for path in sorted(generic_dir.glob("kernel-*")):
+            if path.is_file():
+                _update_hash_path(h, root, path)
+
+    for rel_dir in ("tools", "toolchain", "include"):
+        base = root / rel_dir
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*")):
+            if path.is_symlink() or path.is_file():
+                _update_hash_path(h, root, path)
+
+    # Hash only resolved .config lines that affect tools/ or toolchain/ outputs.
+    cfg_lines = sorted(
+        ln.strip()
+        for ln in cfg_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if TOOLCHAIN_CONFIG_RE.match(ln.strip())
+    )
+    h.update(b"---config---\n")
+    for ln in cfg_lines:
+        h.update(f"{ln}\n".encode("utf-8"))
+
+    digest = h.hexdigest()[:16]
+    key = f"zwrt-toolchain-{TOOLCHAIN_CACHE_VERSION}-{args.target}-{args.subtarget}-{os_tag}-{digest}"
+
+    _append_file(
+        args.github_output,
+        f"key={key}\n"
+        f"hash={digest}\n"
+        f"tools_stamp={tools_stamp}\n"
+        f"toolchain_stamp={toolchain_stamp}\n"
+        f"toolchain_dir={toolchain_dir}\n",
+    )
+    print(f"[OK] Toolchain cache key: {key} (matched {len(cfg_lines)} toolchain/tools .config options)")
+    print(f"     tools_stamp={tools_stamp}")
+    print(f"     toolchain_stamp={toolchain_stamp}")
+    print(f"     toolchain_dir={toolchain_dir}")
+    return 0
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -726,6 +926,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--build-user", default="actions")
     p_cfg.add_argument("--build-host", default="ubuntu")
     p_cfg.set_defaults(func=cmd_gen_config)
+
+    p_tc = sub.add_parser("toolchain-key", help="Compute exact cache key for precompiled host tools and toolchain")
+    p_tc.add_argument("--target", required=True)
+    p_tc.add_argument("--subtarget", required=True)
+    p_tc.add_argument("--config", default=".config")
+    p_tc.add_argument("--tools-stamp", default="")
+    p_tc.add_argument("--toolchain-stamp", default="")
+    p_tc.add_argument("--toolchain-dir", default="")
+    p_tc.add_argument("--github-output", default=None)
+    p_tc.set_defaults(func=cmd_toolchain_key)
 
     p_col = sub.add_parser("collect", help="Collect firmware artifacts and write sha256sums/manifest")
     p_col.add_argument("--target", required=True)
