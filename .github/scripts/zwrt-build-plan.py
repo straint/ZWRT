@@ -230,78 +230,43 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
-def _select_devices(all_devices: list[DeviceInfo], scope: str, raw_devices: str) -> list[DeviceInfo]:
+def _select_devices(all_devices: list[DeviceInfo], raw_devices: str) -> list[DeviceInfo]:
     by_slug = {d.slug: d for d in all_devices}
+    requested = _parse_device_slugs(raw_devices)
+    if not requested:
+        raise ValueError("At least one device slug must be provided via `target` or `devices`.")
 
-    if scope == "single_or_custom":
-        requested = _parse_device_slugs(raw_devices)
-        if not requested:
-            raise ValueError("build_scope=single_or_custom requires a non-empty `devices` input.")
-        unknown = [s for s in requested if s not in by_slug]
-        if unknown:
-            avail_lines = []
-            for t, st, _ in TARGETS:
-                slugs = [d.slug for d in all_devices if d.target == t and d.subtarget == st]
-                avail_lines.append(f"  - {t}/{st} ({len(slugs)}): {', '.join(slugs)}")
-            raise ValueError(
-                f"Unknown device slug(s): {', '.join(unknown)}\n"
-                f"Available device slugs:\n" + "\n".join(avail_lines)
-            )
-        selected: list[DeviceInfo] = []
-        seen: set[str] = set()
-        for slug in requested:
-            if slug not in seen:
-                seen.add(slug)
-                selected.append(by_slug[slug])
-        return selected
+    unknown = [s for s in requested if s not in by_slug]
+    if unknown:
+        avail_lines = []
+        for t, st, _ in TARGETS:
+            slugs = [d.slug for d in all_devices if d.target == t and d.subtarget == st]
+            avail_lines.append(f"  - {t}/{st} ({len(slugs)}): {', '.join(slugs)}")
+        raise ValueError(
+            f"Unknown device slug(s): {', '.join(unknown)}\n"
+            f"Available device slugs:\n" + "\n".join(avail_lines)
+        )
 
-    if scope == "verified_flashable":
-        return [d for d in all_devices if not d.initramfs_only]
-    if scope == "zte_zx279133_all":
-        return [d for d in all_devices if d.target == "zte"]
-    if scope == "zte_routers":
-        return [d for d in all_devices if d.target == "zte" and d.role == "router"]
-    if scope == "zte_pon_onus":
-        return [d for d in all_devices if d.target == "zte" and d.role == "pon-onu"]
-    if scope == "zx279131_all":
-        return [d for d in all_devices if d.target == "zx279131"]
-    if scope == "zx279128_all":
-        return [d for d in all_devices if d.target == "zx279128"]
-    if scope == "all":
-        return list(all_devices)
-
-    raise ValueError(f"Unsupported build_scope: {scope}")
-
-
-def _resolve_selector(selector: str) -> tuple[str, str]:
-    """Resolve unified dropdown value into (scope, devices_raw)."""
-    val = (selector or "").strip()
-    if val.startswith("[GROUP]"):
-        rest = re.sub(r"\([^)]*\)", "", val[len("[GROUP]"):]).strip()
-        if not rest:
-            raise ValueError(f"Malformed group selector: {selector!r}")
-        return rest, ""
-    return "single_or_custom", val
+    selected: list[DeviceInfo] = []
+    seen: set[str] = set()
+    for slug in requested:
+        if slug not in seen:
+            seen.add(slug)
+            selected.append(by_slug[slug])
+    return selected
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
     all_devices = discover_devices()
+    # Multi-device `devices` input takes precedence over single-device `target` dropdown when non-empty.
+    raw_devices = (args.devices or "").strip() or (args.target or "").strip() or (args.selector or "").strip()
     try:
-        if args.selector:
-            scope, raw_devices = _resolve_selector(args.selector)
-        elif args.scope:
-            scope, raw_devices = args.scope, args.devices
-        else:
-            raise ValueError("Either --selector or --scope is required.")
-        selected = _select_devices(all_devices, scope, raw_devices)
+        selected = _select_devices(all_devices, raw_devices)
     except ValueError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
 
-    if not selected:
-        print(f"[ERROR] No devices matched scope={scope!r}", file=sys.stderr)
-        return 1
-
+    scope = "single" if len(selected) == 1 else "multi"
     include: list[dict[str, object]] = []
     if args.mode == "per-device":
         if len(selected) > args.max_jobs:
@@ -345,10 +310,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
                     }
                 )
             else:
-                scope_tag = "custom" if scope == "single_or_custom" else scope
                 include.append(
                     {
-                        "job_id": _sanitize_id(f"{target}-{subtarget}-{scope_tag}"),
+                        "job_id": _sanitize_id(f"{target}-{subtarget}-multi"),
                         "label": f"{target}/{subtarget} ({len(devs)} devices)",
                         "target": target,
                         "subtarget": subtarget,
@@ -375,9 +339,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
     summary_lines = [
         "### ZWRT Firmware Build Plan",
-        f"- **Scope**: `{scope}`",
+        f"- **Selection**: `{scope}` (`{len(selected)}` device(s) across `{len(include)}` job(s))",
         f"- **Build Mode**: `{args.mode}`",
-        f"- **Selected Devices**: `{len(selected)}` across `{len(include)}` job(s)",
         "",
         "| Job ID | Target | Mode | Count | Devices |",
         "| :--- | :--- | :--- | ---: | :--- |",
@@ -1004,10 +967,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--json", action="store_true", help="Emit JSON output")
     p_list.set_defaults(func=cmd_list)
 
-    p_plan = sub.add_parser("plan", help="Resolve build selector or scope/devices into GitHub Actions matrix JSON")
-    p_plan.add_argument("--selector", default="", help="Unified dropdown value (either `[GROUP] <scope> ...` or `<slug> (...)`)")
-    p_plan.add_argument("--scope", default="")
-    p_plan.add_argument("--devices", default="")
+    p_plan = sub.add_parser("plan", help="Resolve single target or multi-device list into GitHub Actions matrix JSON")
+    p_plan.add_argument("--target", default="", help="Single device dropdown value (`<slug> (...)` or `<slug>`)")
+    p_plan.add_argument("--devices", default="", help="Optional multi-device slugs (space/comma/newline separated; overrides --target)")
+    p_plan.add_argument("--selector", default="", help="Legacy alias for --target")
     p_plan.add_argument("--mode", default="auto", choices=["auto", "per-device"])
     p_plan.add_argument("--max-jobs", type=int, default=20)
     p_plan.add_argument("--github-output", default=None)
