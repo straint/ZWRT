@@ -78,13 +78,23 @@ on:
         type: string
         required: false
         default: ''
+      extra_feeds:
+        description: 'Optional extra feeds.conf.default lines (e.g. "src-git name https://...", newline or ";" separated)'
+        type: string
+        required: false
+        default: ''
+      all_kmods:
+        description: 'Compile all kmods (CONFIG_ALL_KMODS=y) and archive zwrt-*-kmods-packages.tar.zst'
+        type: boolean
+        required: false
+        default: false
       enable_ccache:
         description: 'Enable precompiled toolchain + CCache + dl/ caches to speed up rebuilds'
         type: boolean
         required: false
         default: true
       publish_release:
-        description: 'Publish compiled firmware + sha256sums to GitHub Releases'
+        description: 'Publish compiled firmware + sha256sums + manifests to GitHub Releases'
         type: boolean
         required: false
         default: false
@@ -114,7 +124,7 @@ concurrency:
 jobs:
   plan:
     name: Plan Firmware Matrix
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -133,7 +143,7 @@ jobs:
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           SHORT_SHA=$(git rev-parse --short=8 HEAD)
-          DATE_STAMP=$(date -u +%Y%m%d)
+          DATE_STAMP=$(TZ='Asia/Shanghai' date +%Y%m%d)
           TAG="${INPUT_RELEASE_TAG:-zwrt-${DATE_STAMP}-${SHORT_SHA}}"
           echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
           echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -154,8 +164,12 @@ jobs:
   build:
     name: Build ${{ matrix.label }}
     needs: plan
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 350
+    env:
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros,include_file_ctime,include_file_mtime
+      CCACHE_MAXSIZE: 4G
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
@@ -206,14 +220,14 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
             bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar file flex \
-            gawk gcc-multilib g++-multilib genisoimage gettext git gperf help2man intltool \
-            lib32gcc-s1 libc6-dev-i386 libdw-dev libelf-dev libglib2.0-dev libgmp3-dev \
-            libgnutls28-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
+            gawk gcc-multilib g++-multilib genisoimage gettext git gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libdw-dev libelf-dev libglib2.0-dev \
+            libgmp3-dev libgnutls28-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
             libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev lld llvm \
             ninja-build p7zip p7zip-full patch pkgconf python3 python3-docutils \
             python3-pip python3-ply python3-pyelftools python3-setuptools qemu-utils \
-            re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs unzip \
-            upx-ucl wget xmlto xxd zlib1g-dev zstd
+            re2c rsync scons squashfs-tools subversion swig texinfo time uglifyjs unzip \
+            upx-ucl wget xmlto xsltproc xxd zlib1g-dev zstd
 
       - name: Restore dl/ source tarballs cache
         id: restore-dl
@@ -221,7 +235,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: dl
-          key: zwrt-dl-${{ matrix.target }}-${{ matrix.subtarget }}-${{ hashFiles('feeds.conf.default', 'target/linux/generic/kernel-7.3') }}
+          key: zwrt-dl-${{ matrix.target }}-${{ matrix.subtarget }}-${{ hashFiles('feeds.conf.default', 'target/linux/generic/kernel-7.3') }}${{ inputs.all_kmods && '-allkmods' || '' }}
           restore-keys: |
             zwrt-dl-${{ matrix.target }}-${{ matrix.subtarget }}-
             zwrt-dl-
@@ -247,13 +261,22 @@ jobs:
           ' _ "$GITHUB_WORKSPACE"
 
       - name: Update and install feeds (as actions@ubuntu)
+        env:
+          INPUT_EXTRA_FEEDS: ${{ inputs.extra_feeds }}
         run: |
-          sudo -u actions -H bash -euo pipefail -c '
-            cd "$1"
-            echo "Running feeds update/install as $(whoami)@$(hostname)"
-            ./scripts/feeds update -a
-            ./scripts/feeds install -a
-          ' _ "$GITHUB_WORKSPACE"
+          sudo -u actions -H env \
+            INPUT_EXTRA_FEEDS="$INPUT_EXTRA_FEEDS" \
+            bash -euo pipefail -c '
+              cd "$1"
+              if [ -n "${INPUT_EXTRA_FEEDS:-}" ]; then
+                python3 .github/scripts/zwrt-build-plan.py append-feeds \
+                  --feeds-file feeds.conf.default \
+                  --extra-feeds "$INPUT_EXTRA_FEEDS"
+              fi
+              echo "Running feeds update/install as $(whoami)@$(hostname)"
+              ./scripts/feeds update -a
+              ./scripts/feeds install -a
+            ' _ "$GITHUB_WORKSPACE"
 
       - name: Generate .config and run make defconfig (as actions@ubuntu)
         id: defconfig
@@ -264,6 +287,7 @@ jobs:
           INPUT_EXTRA_PACKAGES: ${{ inputs.extra_packages }}
           INPUT_EXTRA_CONFIG: ${{ inputs.extra_config }}
           INPUT_ENABLE_CCACHE: ${{ inputs.enable_ccache }}
+          INPUT_ALL_KMODS: ${{ inputs.all_kmods }}
         run: |
           sudo -u actions -H env \
             JOB_TARGET="$JOB_TARGET" \
@@ -272,6 +296,7 @@ jobs:
             INPUT_EXTRA_PACKAGES="$INPUT_EXTRA_PACKAGES" \
             INPUT_EXTRA_CONFIG="$INPUT_EXTRA_CONFIG" \
             INPUT_ENABLE_CCACHE="$INPUT_ENABLE_CCACHE" \
+            INPUT_ALL_KMODS="$INPUT_ALL_KMODS" \
             bash -euo pipefail -c '
               cd "$1"
               python3 .github/scripts/zwrt-build-plan.py gen-config \
@@ -282,13 +307,14 @@ jobs:
                 --extra-packages "$INPUT_EXTRA_PACKAGES" \
                 --extra-config "$INPUT_EXTRA_CONFIG" \
                 --enable-ccache "$INPUT_ENABLE_CCACHE" \
+                --all-kmods "$INPUT_ALL_KMODS" \
                 --build-user actions \
                 --build-host ubuntu
               echo "=== Generated seed .config ==="
               cat .config
               make defconfig
               echo "=== Expanded target & kernel build identity check ==="
-              grep -E "^CONFIG_(TARGET_|KERNEL_BUILD_|CCACHE)" .config | head -n 60
+              grep -E "^CONFIG_(TARGET_|KERNEL_BUILD_|CCACHE|ALL_KMODS)" .config | head -n 60
             ' _ "$GITHUB_WORKSPACE"
 
       - name: Compute toolchain cache key
@@ -322,7 +348,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: .ccache
-          key: zwrt-ccache-v2-${{ matrix.target }}-${{ matrix.subtarget }}-${{ steps.toolchain-key.outputs.hash }}-${{ github.sha }}
+          key: zwrt-ccache-v2-${{ matrix.target }}-${{ matrix.subtarget }}-${{ steps.toolchain-key.outputs.hash }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.job_id }}
           restore-keys: |
             zwrt-ccache-v2-${{ matrix.target }}-${{ matrix.subtarget }}-${{ steps.toolchain-key.outputs.hash }}-
 
@@ -334,7 +360,6 @@ jobs:
           TOOLS_STAMP: ${{ steps.toolchain-key.outputs.tools_stamp }}
           TOOLCHAIN_STAMP: ${{ steps.toolchain-key.outputs.toolchain_stamp }}
           TOOLCHAIN_DIR: ${{ steps.toolchain-key.outputs.toolchain_dir }}
-          CCACHE_MAXSIZE: 4G
         run: |
           sudo chown -R actions:actions "$GITHUB_WORKSPACE/staging_dir" "$GITHUB_WORKSPACE/.ccache"
           sudo -u actions -H env \
@@ -404,8 +429,12 @@ jobs:
         run: |
           sudo -u actions -H bash -euo pipefail -c '
             cd "$1"
-            make download -j8 || make download -j1 V=s
-            find dl -maxdepth 1 -type f -size -1024c -exec ls -l {} \;
+            make download -j"$(nproc)" || make download -j1 V=s
+            BAD_DL=$(find dl -maxdepth 1 -type f -size -1024c -print -delete)
+            if [ -n "$BAD_DL" ]; then
+              echo "::warning::Removed truncated/corrupt <1 KiB file(s) from dl/; retrying download..."
+              make download -j1 V=s
+            fi
           ' _ "$GITHUB_WORKSPACE"
 
       - name: Build tools & toolchain (on cache miss)
@@ -415,9 +444,6 @@ jobs:
           TOOLS_STAMP: ${{ steps.toolchain-key.outputs.tools_stamp }}
           TOOLCHAIN_STAMP: ${{ steps.toolchain-key.outputs.toolchain_stamp }}
           TOOLCHAIN_DIR: ${{ steps.toolchain-key.outputs.toolchain_dir }}
-          CCACHE_MAXSIZE: 4G
-          CCACHE_COMPILERCHECK: content
-          CCACHE_SLOPPINESS: include_file_ctime,include_file_mtime,time_macros
         run: |
           sudo -u actions -H env \
             TOOLS_STAMP="$TOOLS_STAMP" \
@@ -434,9 +460,13 @@ jobs:
                 echo "::warning::Parallel toolchain build failed; re-running with -j1 V=s for diagnostics..."
                 make -j1 V=s "$TOOLCHAIN_STAMP"
               fi
-              test -f "$TOOLS_STAMP"
-              test -f "$TOOLCHAIN_STAMP"
-              test -f "$TOOLCHAIN_DIR/stamp/.gcc_final_installed"
+              for req in "$TOOLS_STAMP" "$TOOLCHAIN_STAMP" "$TOOLCHAIN_DIR/stamp/.gcc_final_installed"; do
+                if [ ! -f "$req" ]; then
+                  echo "::error::Expected toolchain stamp missing after build: $req"
+                  ls -la staging_dir/host/stamp "$TOOLCHAIN_DIR/stamp" || true
+                  exit 1
+                fi
+              done
             ' _ "$GITHUB_WORKSPACE"
           sudo chown -R "$(id -un):$(id -gn)" "$GITHUB_WORKSPACE/staging_dir/host" "$TOOLCHAIN_DIR"
 
@@ -462,9 +492,6 @@ jobs:
           SR7420_UBOOT_BIN: ${{ steps.sr7420.outputs.uboot_bin || '' }}
           SR7420_HEADER_BIN: ${{ steps.sr7420.outputs.header_bin || '' }}
           INPUT_ENABLE_CCACHE: ${{ inputs.enable_ccache }}
-          CCACHE_MAXSIZE: 4G
-          CCACHE_COMPILERCHECK: content
-          CCACHE_SLOPPINESS: include_file_ctime,include_file_mtime,time_macros
         run: |
           sudo -u actions -H env \
             SR7420_UBOOT_BIN="$SR7420_UBOOT_BIN" \
@@ -508,6 +535,7 @@ jobs:
           JOB_SUBTARGET: ${{ matrix.subtarget }}
           JOB_DEVICES: ${{ matrix.devices }}
           SR7420_PRESENT: ${{ steps.sr7420.outputs.present || 'false' }}
+          INPUT_ALL_KMODS: ${{ inputs.all_kmods }}
         run: |
           sudo -u actions -H env \
             JOB_ID="$JOB_ID" \
@@ -515,6 +543,7 @@ jobs:
             JOB_SUBTARGET="$JOB_SUBTARGET" \
             JOB_DEVICES="$JOB_DEVICES" \
             SR7420_PRESENT="$SR7420_PRESENT" \
+            INPUT_ALL_KMODS="$INPUT_ALL_KMODS" \
             bash -euo pipefail -c '
               cd "$1"
               python3 .github/scripts/zwrt-build-plan.py collect \
@@ -523,7 +552,8 @@ jobs:
                 --devices "$JOB_DEVICES" \
                 --job-id "$JOB_ID" \
                 --out-dir "dist/${JOB_ID}" \
-                --sr7420-blobs-present "$SR7420_PRESENT"
+                --sr7420-blobs-present "$SR7420_PRESENT" \
+                --all-kmods "$INPUT_ALL_KMODS"
             ' _ "$GITHUB_WORKSPACE"
 
       - name: Clean temporary blobs and restore workspace ownership
@@ -579,7 +609,7 @@ jobs:
     name: Publish GitHub Release
     needs: [plan, build]
     if: ${{ inputs.publish_release && needs.build.result == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: write

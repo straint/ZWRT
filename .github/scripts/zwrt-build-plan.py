@@ -455,6 +455,9 @@ def cmd_gen_config(args: argparse.Namespace) -> int:
         lines.append("CONFIG_DEVEL=y")
         lines.append("CONFIG_CCACHE=y")
 
+    if str(getattr(args, "all_kmods", "false")).lower() in ("1", "true", "yes", "on"):
+        lines.append("CONFIG_ALL_KMODS=y")
+
     # User-specified extra packages (optional; empty by default for official minimal config)
     selected_pkgs: list[str] = []
     seen_pkgs: set[str] = set()
@@ -495,6 +498,39 @@ def cmd_gen_config(args: argparse.Namespace) -> int:
     out_path = Path(args.output)
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"[OK] Wrote {out_path} ({len(lines)} lines) for {args.target}/{args.subtarget} ({len(slugs)} device(s)).")
+    return 0
+
+
+def cmd_append_feeds(args: argparse.Namespace) -> int:
+    raw = (args.extra_feeds or "").strip()
+    if not raw:
+        return 0
+    feeds_file = Path(args.feeds_file)
+    if not feeds_file.is_file():
+        print(f"[ERROR] Feeds file not found: {feeds_file}", file=sys.stderr)
+        return 1
+
+    added: list[str] = []
+    for chunk in raw.splitlines():
+        for part in chunk.split(";"):
+            line = part.strip()
+            if not line:
+                continue
+            if not line.startswith("src-"):
+                print(
+                    f"[ERROR] Invalid feed line (expected src-git/src-link/...): {line!r}",
+                    file=sys.stderr,
+                )
+                return 1
+            added.append(line)
+
+    if added:
+        with feeds_file.open("a", encoding="utf-8") as fh:
+            fh.write("\n# User extra_feeds\n")
+            for line in added:
+                fh.write(f"{line}\n")
+                print(f"  + {line}")
+        print(f"[OK] Appended {len(added)} custom feed(s) to {feeds_file}")
     return 0
 
 
@@ -570,6 +606,8 @@ def _update_hash_path(h: "hashlib._Hash", root: Path, path: Path) -> None:
 
 
 def _resolve_openwrt_stamps(root: Path) -> tuple[str, str, str]:
+    host_os = platform.system() or "Linux"
+    host_arch = platform.machine() or "x86_64"
     snippet = (
         "print-zwrt-stamps:\n"
         '\t@printf "tools_stamp=%s\\n" "$(tools/stamp-compile)"\n'
@@ -583,6 +621,8 @@ def _resolve_openwrt_stamps(root: Path) -> tuple[str, str, str]:
             "-r",
             "-s",
             "OPENWRT_BUILD=1",
+            f"HOST_OS={host_os}",
+            f"HOST_ARCH={host_arch}",
             "-f",
             "Makefile",
             "-f",
@@ -745,7 +785,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
                     "sha256": digest,
                 }
             )
-        elif entry.name in META_FILES:
+        elif entry.name in META_FILES or entry.name.endswith(".manifest"):
             shutil.copy2(entry, out_dir / entry.name)
             meta_copied.append(entry.name)
 
@@ -753,10 +793,57 @@ def cmd_collect(args: argparse.Namespace) -> int:
         print(f"[ERROR] No firmware image files found in {bin_dir}", file=sys.stderr)
         return 1
 
+    notes: list[str] = []
+    all_kmods = str(getattr(args, "all_kmods", "false")).lower() in ("1", "true", "yes", "on")
+    pkgs_dir = bin_dir / "packages"
+    if all_kmods and pkgs_dir.is_dir():
+        host_zstd = ROOT / "staging_dir" / "host" / "bin" / "zstd"
+        zstd_bin = str(host_zstd) if host_zstd.is_file() and os.access(host_zstd, os.X_OK) else shutil.which("zstd")
+        if zstd_bin:
+            kmods_name = f"zwrt-{args.target}-{args.subtarget}-kmods-packages.tar.zst"
+            kmods_dst = out_dir / kmods_name
+            tar_proc = subprocess.Popen(
+                ["tar", "-C", str(bin_dir), "-cf", "-", "packages"],
+                stdout=subprocess.PIPE,
+            )
+            zstd_proc = subprocess.Popen(
+                [zstd_bin, "-q", "-T0", "-9", "-f", "-o", str(kmods_dst)],
+                stdin=tar_proc.stdout,
+            )
+            assert tar_proc.stdout is not None
+            tar_proc.stdout.close()
+            comp_rc = zstd_proc.wait()
+            tar_rc = tar_proc.wait()
+        else:
+            kmods_name = f"zwrt-{args.target}-{args.subtarget}-kmods-packages.tar.gz"
+            kmods_dst = out_dir / kmods_name
+            res = subprocess.run(
+                ["tar", "-C", str(bin_dir), "-czf", str(kmods_dst), "packages"],
+                check=False,
+            )
+            tar_rc, comp_rc = res.returncode, 0
+        if tar_rc != 0 or comp_rc != 0 or not kmods_dst.is_file():
+            print(
+                f"[ERROR] Failed to archive kmods packages directory (tar_rc={tar_rc}, comp_rc={comp_rc})",
+                file=sys.stderr,
+            )
+            return 1
+        fw_entries.append(
+            {
+                "name": kmods_name,
+                "size": kmods_dst.stat().st_size,
+                "sha256": _sha256_file(kmods_dst),
+            }
+        )
+        notes.append(
+            f"已打包全量 `kmod` 软件源（`{kmods_name}`，与本次固件共享内核 `vermagic` 与签名密钥）；"
+            "解压 `packages/` 至 HTTP/GitHub Pages 后，在路由器 `/etc/apk/repositories.d/customfeeds.list` "
+            "指向 `packages/packages.adb` 即可通过 `apk add` 按需安装模块。"
+        )
+
     sha_lines = [f"{item['sha256']}  {item['name']}" for item in fw_entries]
     (out_dir / "sha256sums").write_text("\n".join(sha_lines) + "\n", encoding="utf-8")
 
-    notes: list[str] = []
     sr7420_blobs = str(args.sr7420_blobs_present).lower() in ("1", "true", "yes", "on")
     if "zte_zxslc-sr7420" in slugs and not sr7420_blobs:
         notes.append(
@@ -858,6 +945,18 @@ def cmd_release_notes(args: argparse.Namespace) -> int:
             total_fw += 1
             sections.append(f"| `{dst_name}` | {_fmt_size(size)} | `{digest[:16]}...` |")
 
+        for meta_name in mf.get("metadata_files", []):
+            if not str(meta_name).endswith(".manifest"):
+                continue
+            src_meta = src_dir / str(meta_name)
+            if not src_meta.is_file():
+                continue
+            dst_meta = str(meta_name)
+            if dst_meta in seen_files:
+                dst_meta = f"{job_id}-{dst_meta}"
+            seen_files.add(dst_meta)
+            shutil.copy2(src_meta, upload_dir / dst_meta)
+
         sections.append("")
         for n in mf.get("notes", []):
             if n not in all_notes:
@@ -915,6 +1014,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--github-summary", default=None)
     p_plan.set_defaults(func=cmd_plan)
 
+    p_feeds = sub.add_parser("append-feeds", help="Validate and append custom feed lines to feeds.conf.default")
+    p_feeds.add_argument("--feeds-file", default="feeds.conf.default")
+    p_feeds.add_argument("--extra-feeds", default="")
+    p_feeds.set_defaults(func=cmd_append_feeds)
+
     p_cfg = sub.add_parser("gen-config", help="Generate .config for a build job")
     p_cfg.add_argument("--target", required=True)
     p_cfg.add_argument("--subtarget", required=True)
@@ -923,6 +1027,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--extra-packages", default="")
     p_cfg.add_argument("--extra-config", default="")
     p_cfg.add_argument("--enable-ccache", default="true")
+    p_cfg.add_argument("--all-kmods", default="false")
     p_cfg.add_argument("--build-user", default="actions")
     p_cfg.add_argument("--build-host", default="ubuntu")
     p_cfg.set_defaults(func=cmd_gen_config)
@@ -945,6 +1050,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_col.add_argument("--bin-dir", default=None)
     p_col.add_argument("--out-dir", required=True)
     p_col.add_argument("--sr7420-blobs-present", default="false")
+    p_col.add_argument("--all-kmods", default="false")
     p_col.add_argument("--summary-out", default=None)
     p_col.set_defaults(func=cmd_collect)
 
