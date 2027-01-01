@@ -44,11 +44,11 @@ return view.extend({
 		/* 0 = 原厂默认值，必须原样保留（不能用 || 兜底） */
 		var mbpsVal = function(v) { return (v === null || v === undefined || v === '') ? '0' : String(v); };
 		var mbpsOut = function(el) { var v = String(el.value).trim(); return v === '' ? 0 : Number(v); };
-		var dbaMode = (cfg.dba_mode === 'hw' || cfg.dba_mode === 'auto') ? cfg.dba_mode : 'static';
+		var dbaMode = (cfg.dba_mode === 'static' || cfg.dba_mode === 'auto') ? cfg.dba_mode : 'hw';
 		var dbaSel = E('select', { 'class': 'zfttr-select' }, [
-			E('option', { 'value': 'static', 'selected': dbaMode === 'static' ? 'selected' : null }, '静态平分（默认：每帧固定平分给各从光猫）'),
+			E('option', { 'value': 'hw', 'selected': dbaMode === 'hw' ? 'selected' : null }, '硬件 DBA（默认：原厂方式，按从光猫上报的需求分配）'),
 			E('option', { 'value': 'auto', 'selected': dbaMode === 'auto' ? 'selected' : null }, '自动（2x 机型用硬件 DBA；原生 1.244G 接收用静态平分）'),
-			E('option', { 'value': 'hw', 'selected': dbaMode === 'hw' ? 'selected' : null }, '硬件 DBA（原厂方式，按从光猫上报的需求分配）')
+			E('option', { 'value': 'static', 'selected': dbaMode === 'static' ? 'selected' : null }, '静态平分（每帧固定平分给各从光猫，最多 47 台）')
 		]);
 		var gMbps = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '0', 'max': '2488', 'value': mbpsVal(cfg.guaranteed_mbps), 'placeholder': '0 = 原厂默认' });
 		var mMbps = E('input', { 'class': 'zfttr-input', 'type': 'number', 'min': '0', 'max': '2488', 'value': mbpsVal(cfg.max_mbps), 'placeholder': '0 = 原厂默认' });

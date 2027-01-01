@@ -5360,7 +5360,7 @@ static int nnp_dbg_fttr_fdb_show(struct seq_file *m, void *unused)
 			hw_cnt++;
 	}
 	seq_printf(m,
-		   "comp_port=%u own_xmac=%u comp_xmac=%u comp_hw_port=%u link_up=%u up_hw_req=%u up_hw_active=%u hairpin=%u onu_mask=0x%08x roam_gen=%u active=%u hw_installed=%u\n",
+		   "comp_port=%u own_xmac=%u comp_xmac=%u comp_hw_port=%u link_up=%u up_hw_req=%u up_hw_active=%u hairpin=%u onu_mask=0x%016llx roam_gen=%u active=%u hw_installed=%u\n",
 		   priv->companion_port ? 1U : 0U,
 		   priv->comp_own_xmac ? 1U : 0U,
 		   priv->comp_xmac_idx,
@@ -5369,7 +5369,7 @@ static int nnp_dbg_fttr_fdb_show(struct seq_file *m, void *unused)
 		   READ_ONCE(vpriv->fttr_up_hw_req) ? 1U : 0U,
 		   READ_ONCE(vpriv->fttr_up_hw_active) ? 1U : 0U,
 		   READ_ONCE(vpriv->fttr_hairpin_en) ? 1U : 0U,
-		   READ_ONCE(vpriv->fttr_onu_mask),
+		   (unsigned long long)READ_ONCE(vpriv->fttr_onu_mask),
 		   READ_ONCE(vpriv->fttr_roam_gen4),
 		   active_cnt, hw_cnt);
 	for (i = 0U; i < NNP_FTTR_FDB_MAX; ++i) {
@@ -5982,16 +5982,16 @@ static int nnp_map_pon_hw_if_available(struct nnp_kmod_priv *vpriv)
 
 static inline u8 nnp_fttr_gem_to_onu_id(u16 gem16)
 {
-	if (gem16 >= 0x0100U && gem16 < 0x0120U)
+	if (gem16 >= 0x0100U && gem16 < 0x0140U)
 		return (u8)(gem16 - 0x0100U);
 	return 0xffU;
 }
 
 static bool nnp_fttr_onu_allowed(const struct nnp_kmod_priv *vpriv, u8 onu_id)
 {
-	if (!READ_ONCE(vpriv->fttr_onu_mask_set) || onu_id >= 32U)
+	if (!READ_ONCE(vpriv->fttr_onu_mask_set) || onu_id >= 64U)
 		return true;
-	return (READ_ONCE(vpriv->fttr_onu_mask) & BIT(onu_id)) != 0U;
+	return (READ_ONCE(vpriv->fttr_onu_mask) & BIT_ULL(onu_id)) != 0ULL;
 }
 
 static void nnp_fttr_learn_rx(struct nnp_kmod_priv *vpriv, const u8 *smac,
@@ -6444,19 +6444,19 @@ static ssize_t fttr_onu_mask_show(struct device *dev,
 {
 	struct nnp_kmod_priv *vpriv = dev_get_drvdata(dev);
 	unsigned long flags;
-	u32 fdb_mask = 0U;
+	u64 fdb_mask = 0ULL;
 	unsigned int i;
 
 	spin_lock_irqsave(&vpriv->fttr_fdb_lock, flags);
 	for (i = 0U; i < NNP_FTTR_FDB_MAX; ++i) {
 		if (vpriv->fttr_fdb[i].active &&
 		    !vpriv->fttr_fdb[i].del_pending &&
-		    vpriv->fttr_fdb[i].onu_id < 32U)
-			fdb_mask |= BIT(vpriv->fttr_fdb[i].onu_id);
+		    vpriv->fttr_fdb[i].onu_id < 64U)
+			fdb_mask |= BIT_ULL(vpriv->fttr_fdb[i].onu_id);
 	}
 	spin_unlock_irqrestore(&vpriv->fttr_fdb_lock, flags);
-	return sysfs_emit(buf, "0x%08x\n",
-			  READ_ONCE(vpriv->fttr_onu_mask) | fdb_mask);
+	return sysfs_emit(buf, "0x%016llx\n",
+			  (unsigned long long)(READ_ONCE(vpriv->fttr_onu_mask) | fdb_mask));
 }
 
 static ssize_t fttr_onu_mask_store(struct device *dev,
@@ -6464,12 +6464,12 @@ static ssize_t fttr_onu_mask_store(struct device *dev,
 				   const char *buf, size_t count)
 {
 	struct nnp_kmod_priv *vpriv = dev_get_drvdata(dev);
-	u32 mask;
+	u64 mask;
 	unsigned long flags;
 	unsigned int i;
 	int rc;
 
-	rc = kstrtou32(buf, 0, &mask);
+	rc = kstrtou64(buf, 0, &mask);
 	if (rc)
 		return rc;
 	WRITE_ONCE(vpriv->fttr_onu_mask, mask);

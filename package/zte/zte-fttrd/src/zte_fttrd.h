@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <time.h>
 
-#define FTTR_MAX_ONUS		16
+#define FTTR_MAX_ONUS		64
 #define FTTR_MAX_UNIS		4
 #define UX3326_I2C_ADDR		0x60
 #define UX3326_CAL_SIZE		1344
@@ -762,9 +762,9 @@ enum fttr_drift_mode {
 
 /* zte_fttr.global.dba_mode */
 enum fttr_dba_mode {
-	FTTR_DBA_HW = 0,	/* ZX201 hardware SR-DBA */
-	FTTR_DBA_STATIC,	/* CPU-written even split of every frame */
-	FTTR_DBA_AUTO,		/* default: hw with the 2x receiver, static with a native one */
+	FTTR_DBA_HW = 0,	/* default: stock ZX201 hardware SR-DBA */
+	FTTR_DBA_STATIC,	/* CPU-written even split of every frame (at most 47 ONUs) */
+	FTTR_DBA_AUTO,		/* hw with the 2x receiver, static with a native one */
 };
 
 /* Why hw DBA is not (or no longer) in effect */
@@ -785,7 +785,7 @@ enum fttr_dba_reason {
 
 /* Hardware DBA T-CONT table built from the slaves in O5 (zx201_dba.c) */
 #define FTTR_DBA_WORDS		7U
-#define FTTR_DBA_SLOTS		(FTTR_MAX_ONUS * 2U)	/* [onu] OMCC, [16 + onu] data */
+#define FTTR_DBA_SLOTS		(FTTR_MAX_ONUS * 2U)	/* [onu] OMCC, [64 + onu] data */
 
 struct fttr_dba_in {
 	uint8_t onu_id;
@@ -848,7 +848,7 @@ struct fttr_ctx {
 	bool hw_ready;
 	bool laser_on;
 	bool sysfs_synced;
-	uint32_t last_onu_mask;
+	uint64_t last_onu_mask;
 	bool last_hairpin;
 	bool last_hw_upstream;
 	int hw_upstream_err;	/* errno of the last fttr_up_hw write, 0: active then */

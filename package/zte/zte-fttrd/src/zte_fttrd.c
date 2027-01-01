@@ -163,13 +163,13 @@ static void fttr_sync_mcast_uc(struct fttr_ctx *ctx, bool need)
 
 void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force)
 {
-	uint32_t mask = 0;
+	uint64_t mask = 0;
 	bool mc_uc = false;
 	char buf[24];
 
 	for (int i = 0; i < FTTR_MAX_ONUS; i++) {
 		if (fttr_onu_service_open(ctx, &ctx->onus[i])) {
-			mask |= (1U << (ctx->onus[i].onu_id & 0x1fU));
+			mask |= (1ULL << (ctx->onus[i].onu_id & 0x3fU));
 			if (fttr_onu_drops_mcast(&ctx->onus[i]))
 				mc_uc = true;
 		}
@@ -187,7 +187,7 @@ void fttr_sync_datapath_sysfs(struct fttr_ctx *ctx, bool force)
 	write_sysfs_str("/sys/class/net/fttr0/brport/hairpin_mode",
 			ctx->cfg.hairpin ? "1\n" : "0\n");
 
-	snprintf(buf, sizeof(buf), "0x%08x\n", mask);
+	snprintf(buf, sizeof(buf), "0x%016llx\n", (unsigned long long)mask);
 	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", buf);
 
 	ctx->last_onu_mask = mask;
@@ -225,7 +225,7 @@ static int fttr_stop_hw_only(void)
 	} else {
 		zx201_led_update(&tmp);
 	}
-	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
+	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x0000000000000000\n");
 
 	s = socket(AF_INET, SOCK_DGRAM | O_CLOEXEC, 0);
 	if (s >= 0) {
@@ -346,8 +346,8 @@ static void load_uci_config(struct fttr_ctx *ctx)
 	ctx->native_auto = board_is("zte,g7615av5") ? FTTR_NATIVE_STOCK :
 			   board_is("zte,g7615v2") ? FTTR_NATIVE_G7615V2 :
 			   FTTR_NATIVE_LEGACY;
-	/* static DBA by default until live-verified; 0 = default value (zte_fttr.config, rpcd and LuCI agree) */
-	ctx->cfg.dba_mode = FTTR_DBA_STATIC;
+	/* hw DBA by default (falls back to static on failure); 0 = default value (zte_fttr.config, rpcd and LuCI agree) */
+	ctx->cfg.dba_mode = FTTR_DBA_HW;
 	ctx->cfg.guaranteed_mbps = 0;
 	ctx->cfg.max_mbps = 0;
 	ctx->cfg.iptv_vlan = 0;
@@ -1455,7 +1455,7 @@ int main(int argc, char **argv)
 		(void)zx201_olt_set_laser(&g_ctx, false);
 		(void)zx201_reg_write(&g_ctx, ZX201_REG_GPIO_OUT, 0U);
 	}
-	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x00000000\n");
+	write_sysfs_str("/sys/class/net/fttr0/device/fttr_onu_mask", "0x0000000000000000\n");
 	g_ctx.cfg.mcast_unicast = FTTR_MC_UC_AUTO;
 	fttr_sync_mcast_uc(&g_ctx, false);
 	if (g_ubus)

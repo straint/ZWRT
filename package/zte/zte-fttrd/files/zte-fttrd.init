@@ -84,7 +84,7 @@ fttr_quiesce_hw() {
 		/usr/sbin/zte-fttrd --stop-hw >/dev/null 2>&1 || true
 	fi
 	fttr_set_kdat_enable 0
-	[ -w /sys/class/net/fttr0/device/fttr_onu_mask ] && printf '0x00000000\n' > /sys/class/net/fttr0/device/fttr_onu_mask 2>/dev/null || true
+	[ -w /sys/class/net/fttr0/device/fttr_onu_mask ] && printf '0x0000000000000000\n' > /sys/class/net/fttr0/device/fttr_onu_mask 2>/dev/null || true
 	[ -d /sys/class/net/fttr0 ] && ip link set dev fttr0 down >/dev/null 2>&1 || true
 	[ -d /sys/class/net/mini-olt ] && ip link set dev mini-olt down >/dev/null 2>&1 || true
 	fttr_set_miniolt_power 0 || true

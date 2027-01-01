@@ -1323,9 +1323,50 @@ static void zx201_dba_static_map(struct fttr_ctx *ctx)
 	 */
 	const uint16_t omci_len = 256;
 	const uint16_t omcc_only = omci_len + FTTR_BURST_GAP;
+	const uint32_t frame_avail = 19300U - 64U;
+	int fit_slots[FTTR_MAX_ONUS];
+	int n_fit = 0, n_svc_fit = 0;
+	uint32_t used_min = 0;
+	static int last_dropped;
+
+	/* Fit service-open ONUs first so unauthenticated arrivals cannot crowd
+	 * them out of the 19440-byte frame, then fit unauthenticated ONUs in
+	 * the remaining room.
+	 */
+	for (int pass = 0; pass < 2; pass++) {
+		const bool want_svc = (pass == 0);
+
+		for (int k = 0; k < n_on; k++) {
+			const bool svc = fttr_onu_service_open(ctx, &ctx->onus[online_slots[k]]);
+			const uint32_t need = svc ? (uint32_t)(omcc_only + 1U) : (uint32_t)omcc_only;
+
+			if (svc != want_svc || used_min + need > frame_avail)
+				continue;
+			fit_slots[n_fit++] = online_slots[k];
+			if (svc)
+				n_svc_fit++;
+			used_min += need;
+		}
+	}
+	if (n_fit < n_on) {
+		int dropped = n_on - n_fit;
+
+		if (dropped != last_dropped) {
+			fprintf(stderr,
+				"zte-fttrd: static DBA frame full (%d/%d ONUs scheduled); use dba_mode 'hw' for >47 ONUs\n",
+				n_fit, n_on);
+			last_dropped = dropped;
+		}
+	} else {
+		last_dropped = 0;
+	}
+	memcpy(online_slots, fit_slots, (size_t)n_fit * sizeof(online_slots[0]));
+	n_on = n_fit;
+	n_svc = n_svc_fit;
+
+	const uint32_t unauth_bytes = (uint32_t)(n_on - n_svc) * omcc_only;
 	const uint16_t share = n_svc ?
-		(uint16_t)((19300U - 64U - (uint32_t)(n_on - n_svc) * omcc_only) /
-			   (uint32_t)n_svc) : omcc_only;
+		(uint16_t)((frame_avail - unauth_bytes) / (uint32_t)n_svc) : omcc_only;
 	uint16_t s1 = 64U;
 	int idx = 0;
 
@@ -3708,7 +3749,7 @@ void zx201_olt_los_tick(struct fttr_ctx *ctx)
 		if (!o->present || !o->online)
 			continue;
 		online++;
-		if (gasp & (1U << o->onu_id))
+		if (o->onu_id < 32U && (gasp & (1U << o->onu_id)))
 			o->gasp_mono = mono_now;
 		if (zx201_urx_read(ctx, ZX201_URX_MEM_ONU_ALARM, o->onu_id, &alm) < 0) {
 			o->los_scans = 0;

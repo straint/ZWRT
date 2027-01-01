@@ -198,9 +198,9 @@ const LOID_AUTH_MODES = [ 'legacy', 'loid', 'loid_pw', 'accept_any' ];
 const LOID_MES = [ 'auto', 'ctc_65530', 'itu_256' ];
 const LOID_PROFILES = [ 'ct_fttr', 'custom' ];
 
-/* zte_fttr.global.dba_mode: 'static' (default), 'hw' (stock hardware DBA), or 'auto' */
+/* zte_fttr.global.dba_mode: 'hw' (default, stock hardware DBA), 'static', or 'auto' */
 function dba_mode_of(v) {
-	return (v == 'hw' || v == 'auto') ? v : 'static';
+	return (v == 'static' || v == 'auto') ? v : 'hw';
 }
 
 /*

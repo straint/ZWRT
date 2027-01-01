@@ -87,6 +87,8 @@ static struct zx201_omci_frame rxq[64];
 static uint16_t fail_send_me;
 static struct zx201_omci_frame failed_send;
 static unsigned int rxn;
+static struct { uint32_t hi, lo; } bwm_cap[FTTR_MAX_ONUS * 2 + 4];
+static unsigned int bwm_cap_n;
 
 static bool is_bad(const struct slave *s)
 {
@@ -264,6 +266,17 @@ static int sim_ioctl(int fd, unsigned long cmd, ...)
 		if (reg == ZX201_REG_URX_IND_DATA0 &&
 		    regs[ZX201_REG_URX_IND_CMD] >> 20 == ZX201_URX_MEM_TCONT)
 			urx_tcont[regs[ZX201_REG_URX_IND_CMD] & 0xfffU] = val;
+		if (reg == ZX201_REG_DBA_BWMDAT0 &&
+		    (regs[ZX201_REG_DBA_BWMCMD] >> 20) <= 1U) {
+			unsigned int idx = regs[ZX201_REG_DBA_BWMCMD] & 0xfffffU;
+
+			if (idx < sizeof(bwm_cap) / sizeof(bwm_cap[0])) {
+				bwm_cap[idx].hi = regs[ZX201_REG_DBA_BWMDAT1];
+				bwm_cap[idx].lo = val;
+				if (idx + 1U > bwm_cap_n)
+					bwm_cap_n = idx + 1U;
+			}
+		}
 		if (counters && reg == ZX201_REG_URX_IND_CMD && val >> 20 == 0x100U)
 			count_read(&cnt_up[val & 0xfffffU], ZX201_REG_URX_IND_DATA0);
 		else if (counters && reg == ZX201_REG_DTX_IND_CMD && val >> 20 == 0x103U)
@@ -1398,10 +1411,110 @@ static void test_native_recovery(uint8_t set, uint8_t dba_mode, bool idle)
 	       v2 ? "passed" : "off");
 }
 
+static void test_64_onus(void)
+{
+	struct fttr_dba_in in[FTTR_MAX_ONUS];
+	struct fttr_dba_table t;
+	uint64_t seen_alloc_omcc = 0, seen_alloc_data = 0;
+
+	assert(FTTR_MAX_ONUS == 64 && FTTR_DBA_SLOTS == 128U);
+	for (unsigned int i = 0; i < FTTR_MAX_ONUS; i++) {
+		in[i].onu_id = (uint8_t)i;
+		in[i].rate = FTTR_RATE_GPON;
+		in[i].data = true;
+	}
+	fttr_dba_build(in, FTTR_MAX_ONUS, 0, 0, &t);
+	assert(t.n == 128U && t.gap_head == 0 && t.new_head == 0x100U);
+	for (unsigned int i = 0; i < t.n; i++) {
+		unsigned int onu = t.e[i].alloc & 0xffU;
+
+		assert(onu < 64U);
+		if (t.e[i].alloc < 0x100U) {
+			assert(t.e[i].slot == onu);
+			seen_alloc_omcc |= 1ULL << onu;
+		} else {
+			assert(t.e[i].slot == 64U + onu);
+			seen_alloc_data |= 1ULL << onu;
+		}
+	}
+	assert(seen_alloc_omcc == ~0ULL && seen_alloc_data == ~0ULL);
+
+	/* Static DBA with 64 service-open ONUs caps safely to 47 ONUs (94 entries) */
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.hw_ready = true;
+	ctx.laser_on = true;
+	ctx.cfg.dba_mode = FTTR_DBA_STATIC;
+	ctx.cfg.loid_mode = FTTR_LOID_LEGACY;
+	for (unsigned int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o = &ctx.onus[i];
+
+		o->present = o->online = true;
+		o->onu_id = (uint8_t)i;
+		o->omci_gem = (uint16_t)i;
+		o->data_gem = (uint16_t)(0x100U + i);
+		o->alloc_id = (uint16_t)(0x100U + i);
+		o->auth_state = FTTR_AUTH_OPEN;
+	}
+	bwm_cap_n = 0;
+	regs[ZX201_REG_DBA_BWMCMD] = 0x00f00000U;
+	zx201_dba_static_map(&ctx);
+	assert(bwm_cap_n == 47U * 2U);
+	for (unsigned int i = 0; i < bwm_cap_n; i++) {
+		uint16_t start = (uint16_t)(bwm_cap[i].lo >> 16);
+		uint16_t stop = (uint16_t)(bwm_cap[i].lo & 0xffffU);
+
+		assert(start <= stop && stop < 19440U);
+	}
+	assert((bwm_cap[bwm_cap_n - 1].hi & (ZX201_BWM_END_OF_FRM | ZX201_BWM_END_OF_MAP)) ==
+	       (ZX201_BWM_END_OF_FRM | ZX201_BWM_END_OF_MAP));
+
+	/* Static DBA prioritizes all 40 service-open ONUs over 24 unauthenticated ONUs */
+	ctx.cfg.loid_mode = FTTR_LOID_ONLY;
+	for (unsigned int i = 0; i < FTTR_MAX_ONUS; i++)
+		ctx.onus[i].auth_state = i >= 24U ? FTTR_AUTH_OK : FTTR_AUTH_PENDING;
+	bwm_cap_n = 0;
+	regs[ZX201_REG_DBA_BWMCMD] = 0x00f00000U;
+	zx201_dba_static_map(&ctx);
+	/* 40 service-open (80 entries) + 7 unauthenticated (7 entries) = 87 entries */
+	assert(bwm_cap_n == 87U);
+	seen_alloc_data = 0;
+	for (unsigned int i = 0; i < bwm_cap_n; i++) {
+		uint16_t alloc = (uint16_t)((bwm_cap[i].hi >> 12) & 0xfffU);
+		uint16_t start = (uint16_t)(bwm_cap[i].lo >> 16);
+		uint16_t stop = (uint16_t)(bwm_cap[i].lo & 0xffffU);
+
+		assert(start <= stop && stop < 19440U);
+		if (alloc >= 0x100U)
+			seen_alloc_data |= 1ULL << (alloc - 0x100U);
+	}
+	assert(seen_alloc_data == 0xffffffffff000000ULL);
+
+	/* 32-bit hardware dying gasp register must not shift past 31 */
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.hw_ready = true;
+	ctx.laser_on = true;
+	ctx.urx_ind_ok = true;
+	ctx.urx_prof = FTTR_URX_STOCK;
+	ctx.onus[0].present = ctx.onus[0].online = true;
+	ctx.onus[0].onu_id = 0;
+	ctx.onus[32].present = ctx.onus[32].online = true;
+	ctx.onus[32].onu_id = 32;
+	ctx.onus[63].present = ctx.onus[63].online = true;
+	ctx.onus[63].onu_id = 63;
+	regs[ZX201_REG_URX_GASP] = 0xffffffffU;
+	now_us = 10000000LL;
+	zx201_olt_los_tick(&ctx);
+	assert(ctx.onus[0].gasp_mono == 10LL);
+	assert(ctx.onus[32].gasp_mono == 0LL);
+	assert(ctx.onus[63].gasp_mono == 0LL);
+	printf("64 ONUs: hw DBA 128 slots, static cap 47 (service-open prioritized), gasp bounded\n");
+}
+
 int main(void)
 {
 	test_due();
 	test_onu_stats();
+	test_64_onus();
 	test_cured(FTTR_LOID_LEGACY, false, 120);
 	test_cured(FTTR_LOID_LEGACY, true, 120);
 	test_cured(FTTR_LOID_ONLY, false, 180);

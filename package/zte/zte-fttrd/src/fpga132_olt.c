@@ -2376,7 +2376,7 @@ void fpga132_olt_los_tick(struct fttr_ctx *ctx)
 
 		if (!o->present || !o->online)
 			continue;
-		if (gasp & (1U << o->onu_id))
+		if (o->onu_id < 32U && (gasp & (1U << o->onu_id)))
 			o->gasp_mono = mono_now;
 		if (fpga132_urx_read(ctx, ZX201_URX_MEM_ONU_ALARM, o->onu_id, &alm) < 0) {
 			o->los_scans = 0;

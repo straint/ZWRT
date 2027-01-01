@@ -640,7 +640,7 @@ struct nnp_kmod_priv {
 	bool fttr_up_hw_active;
 	bool fttr_hairpin_en;
 	bool fttr_onu_mask_set;
-	u32  fttr_onu_mask;
+	u64  fttr_onu_mask;
 	u8   fttr_roam_gen4;
 #define NNP_FTTR_FDB_MAX 128U
 	struct {
