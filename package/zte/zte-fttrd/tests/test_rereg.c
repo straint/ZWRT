@@ -1507,7 +1507,50 @@ static void test_64_onus(void)
 	assert(ctx.onus[0].gasp_mono == 10LL);
 	assert(ctx.onus[32].gasp_mono == 0LL);
 	assert(ctx.onus[63].gasp_mono == 0LL);
-	printf("64 ONUs: hw DBA 128 slots, static cap 47 (service-open prioritized), gasp bounded\n");
+
+	/* Poll loop must drain queued OMCI replies for ONUs 50..63 before
+	 * aging them out as silent for 30s.
+	 */
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.hw_ready = true;
+	ctx.laser_on = true;
+	ctx.urx_ind_ok = true;
+	ctx.urx_prof = FTTR_URX_STOCK;
+	ctx.dba_active = true;
+	ctx.poll_tick = 1U;
+	ctx.omci_sock = 0;
+	now_us = 100000000LL;
+	rxn = 0;
+	for (unsigned int i = 0; i < FTTR_MAX_ONUS; i++) {
+		struct fttr_onu *o = &ctx.onus[i];
+
+		o->present = o->online = true;
+		o->onu_id = (uint8_t)i;
+		o->omci_gem = (uint16_t)i;
+		o->data_gem = (uint16_t)(0x100U + i);
+		o->alloc_id = (uint16_t)(0x100U + i);
+		o->state = ONU_STATE_OMCI_SYNCED;
+		o->last_seen_mono = (i >= 50U) ? 69LL : 100LL;
+		if (i >= 50U) {
+			struct zx201_omci_frame f;
+
+			memset(&f, 0, sizeof(f));
+			f.tpid_be = htons(0x0701U);
+			f.gem_be = htons((uint16_t)i);
+			f.msg_type = 0x29U;
+			f.dev_id = 0x0aU;
+			f.me_class_be = htons(2U);
+			f.trailer_len_be = htonl(0x00000028U);
+			rxq[rxn++] = f;
+		}
+	}
+	(void)zx201_olt_poll_ploam_and_ranging(&ctx);
+	assert(rxn == 0U);
+	for (unsigned int i = 50U; i < FTTR_MAX_ONUS; i++) {
+		assert(ctx.onus[i].online);
+		assert(ctx.onus[i].last_seen_mono >= 100LL);
+	}
+	printf("64 ONUs: hw DBA 128 slots, static cap 47 (service-open prioritized), gasp bounded, OMCI RX drained mid-poll\n");
 }
 
 int main(void)

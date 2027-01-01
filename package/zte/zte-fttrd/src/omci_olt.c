@@ -40,15 +40,31 @@ struct zx201_omci_frame {
 
 _Static_assert(sizeof(struct zx201_omci_frame) == 108, "OMCI frame layout");
 
+#define OMCI_RCVBUF_BYTES	(2 * 1024 * 1024)
+
 int omci_olt_open(struct fttr_ctx *ctx)
 {
 	struct ifreq ifr;
+	int rcvbuf = OMCI_RCVBUF_BYTES;
 
 	omci_olt_close(ctx);
 	ctx->omci_sock = socket(AF_PACKET, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC,
 				htons(ETH_P_ALL));
 	if (ctx->omci_sock < 0)
 		return -errno;
+
+	/* Each RX frame on mini-olt arrives in a full 4 KiB page skb
+	 * (truesize ~4352 B), so Linux's default 208 KiB rmem_default fills at
+	 * 49 frames and silently drops replies from ONU 50+. Force a 2 MiB
+	 * receive buffer (falling back to SO_RCVBUF if unprivileged) so 64/128+
+	 * ONUs and concurrent MIB uploads do not overflow AF_PACKET.
+	 */
+#ifdef SO_RCVBUFFORCE
+	if (setsockopt(ctx->omci_sock, SOL_SOCKET, SO_RCVBUFFORCE,
+		       &rcvbuf, sizeof(rcvbuf)) < 0)
+#endif
+		(void)setsockopt(ctx->omci_sock, SOL_SOCKET, SO_RCVBUF,
+				 &rcvbuf, sizeof(rcvbuf));
 
 	memset(&ifr, 0, sizeof(ifr));
 	snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "mini-olt");

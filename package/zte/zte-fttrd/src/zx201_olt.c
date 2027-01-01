@@ -3870,6 +3870,10 @@ bool zx201_olt_poll_ploam_and_ranging(struct fttr_ctx *ctx)
 		struct fttr_onu *o = &ctx->onus[i];
 		if (!o->present || !o->online)
 			continue;
+		/* Drain replies continuously instead of letting all 64/128 ONUs'
+		 * 4 KiB-page skbs pile up in AF_PACKET during the poll loop.
+		 */
+		omci_olt_handle_rx(ctx);
 		if (o->last_seen_mono > 0 &&
 		    (mono_now - o->last_seen_mono) > FTTR_ONU_STALE_SEC) {
 			fprintf(stderr, "zte-fttrd: onu=%u SN=%s silent for %llds, offline\n",
