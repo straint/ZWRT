@@ -1,0 +1,661 @@
+name: Build ZWRT Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: '单机型选择（下方 devices 留空时生效）'
+        type: choice
+        required: true
+        default: 'star_sg350h (STAR SG350H)'
+        options:
+          # Routers (zte/zx279133)
+          - 'zte_zxslc-sr1010 (ZTE ZXSLC SR1010)'
+          - 'zte_zxslc-sr1010-max (ZTE ZXSLC SR1010 Max)'
+          - 'zte_zxslc-sr7420 (ZTE ZXSLC SR7420 / BE7200 MAX)'
+          # Verified / Flashable PON ONUs & FTTR (zte/zx279133)
+          - 'cmcc_fxm6000 (CMCC FXM6000)'
+          - 'cmdc_dcmg150 (CMDC DCMG150)'
+          - 'cmdc_hx5-9salite (CMDC HX5-9saLite)'
+          - 'skyworth_sk-d840l (Skyworth SK-D840L)'
+          - 'skyworth_sk-d840n (Skyworth SK-D840N)'
+          - 'skyworth_sk-d841n (Skyworth SK-D841N)'
+          - 'skyworth_sk-d847n (Skyworth SK-D847N)'
+          - 'skyworth_sk-d849l (Skyworth SK-D849L)'
+          - 'skyworth_sk-d849n-cm (Skyworth SK-D849N CM)'
+          - 'skyworth_sk-d849n-cu (Skyworth SK-D849N CU)'
+          - 'star_sg350h (STAR SG350H)'
+          - 'star_sg651h (STAR SG651H)'
+          - 'zte_f7005mv3 (ZTE ZXHN F7005MV3)'
+          - 'zte_f7005tv3 (ZTE ZXHN F7005TV3)'
+          - 'zte_f7015mv3 (ZTE ZXHN F7015MV3)'
+          - 'zte_f7015tv3 (ZTE ZXHN F7015TV3)'
+          - 'zte_f7015uv3b (ZTE ZXHN F7015UV3b)'
+          - 'zte_f7615mv3 (ZTE ZXHN F7615MV3)'
+          - 'zte_f7615mv30 (ZTE ZXHN F7615MV30)'
+          - 'zte_f7615tv3 (ZTE ZXHN F7615TV3)'
+          - 'zte_f7615tv3-4m (ZTE ZXHN F7615TV3 4M layout)'
+          - 'zte_f7615uv3b (ZTE ZXHN F7615UV3b)'
+          - 'zte_g100l-cu (ZTE ZXHN G100L China Unicom)'
+          - 'zte_g100p-17n3-256m (ZTE ZXEN G100P-17N3 256M NAND)'
+          - 'zte_g100s-v2 (ZTE ZXEN G100S V2.0)'
+          - 'zte_g1615-cmcc (ZTE ZXHN G1615 CMCC)'
+          - 'zte_g7606v6 (ZTE ZXHN G7606V6)'
+          - 'zte_g7615av5 (ZTE ZXHN G7615AV5)'
+          - 'zte_g7615tv2 (ZTE ZXHN G7615TV2)'
+          - 'zte_g7615v2 (ZTE ZXHN G7615V2)'
+          - 'zte_g7715v5 (ZTE ZXHN G7715V5)'
+          - 'zte_g7716v6 (ZTE ZXHN G7716V6)'
+          # Initramfs-only PON ONUs (zte/zx279133)
+          - 'star_sg659hz (STAR SG659HZ - initramfs only)'
+          - 'zte_g100l-17n5 (ZTE G100L-17N5 - initramfs only)'
+          - 'zte_g100s-17n3 (ZTE ZXEN G100S/G100P-17N3 512M - initramfs only)'
+          - 'zte_g7611v2 (ZTE ZXHN G7611V2 - initramfs only)'
+          # PON ONUs & FTTR (zte/zx279132)
+          - 'cmdc_hx5-fm1pro (CMDC HX5-FM1Pro - ZX279132 Syzygy)'
+          - 'zte_g100 (ZTE ZXHN G100 512M NAND - ZX279132)'
+          - 'zte_g301 (ZTE ZXHN G301 - ZX279132)'
+          - 'zte_g7615 (ZTE ZXHN G7615 - ZX279132 Syzygy)'
+          - 'zte_g7615a (ZTE ZXHN G7615A - ZX279132 Syzygy)'
+          - 'zte_hx5_fm1pro (ZTE ZXHN HX5-FM1Pro - ZX279132)'
+          # ZX279131 platform
+          - 'ruijie_t60g (Ruijie T60G - zx279131)'
+          - 'zte_f4610u (ZTE ZXHN F4610U - zx279131 initramfs only)'
+          - 'zte_f7610m0 (ZTE ZXHN F7610M0 - zx279131 initramfs only)'
+          - 'zte_f7610u (ZTE ZXHN F7610U - zx279131 initramfs only)'
+          # ZX279128 platform
+          - 'zte_zxhn-z500 (ZTE ZXHN Z500 - zx279128)'
+      devices:
+        description: '多机型同时编译（可选，留空用上方单机型；填多个机型 ID，空格/逗号分隔，如: zte_g7615 zte_f7005mv3）'
+        type: string
+        required: false
+        default: ''
+      build_mode:
+        description: '多机型编译方式: auto 同平台合并 multi-profile 单 job; per-device 每机型独立并行 job (最多20)'
+        type: choice
+        required: true
+        default: auto
+        options:
+          - auto
+          - per-device
+      extra_packages:
+        description: 'Optional extra package names (leave empty for official minimal config)'
+        type: string
+        required: false
+        default: ''
+      extra_config:
+        description: 'Optional extra .config lines (newline or ";" separated; leave empty for official minimal config)'
+        type: string
+        required: false
+        default: ''
+      extra_feeds:
+        description: 'Optional extra feeds.conf.default lines (e.g. "src-git name https://...", newline or ";" separated)'
+        type: string
+        required: false
+        default: ''
+      all_kmods:
+        description: 'Compile all kmods (CONFIG_ALL_KMODS=y) and archive zwrt-*-kmods-packages.tar.zst'
+        type: boolean
+        required: false
+        default: false
+      enable_ccache:
+        description: 'Enable precompiled toolchain + CCache + dl/ caches to speed up rebuilds'
+        type: boolean
+        required: false
+        default: true
+      publish_release:
+        description: 'Publish compiled firmware + sha256sums + manifests to GitHub Releases'
+        type: boolean
+        required: false
+        default: false
+      release_tag:
+        description: 'Custom GitHub Release tag (optional; auto-generated as zwrt-YYYYMMDD-<sha> if empty)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-firmware-${{ inputs.devices || inputs.target }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan Firmware Matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      job_count: ${{ steps.plan.outputs.job_count }}
+      total_devices: ${{ steps.plan.outputs.total_devices }}
+      resolved_scope: ${{ steps.plan.outputs.resolved_scope }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve metadata & release tag
+        id: meta
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          SHORT_SHA=$(git rev-parse --short=8 HEAD)
+          DATE_STAMP=$(TZ='Asia/Shanghai' date +%Y%m%d)
+          TAG="${INPUT_RELEASE_TAG:-zwrt-${DATE_STAMP}-${SHORT_SHA}}"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved commit=${SHORT_SHA}, release_tag=${TAG}"
+
+      - name: Generate build matrix
+        id: plan
+        env:
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_DEVICES: ${{ inputs.devices }}
+          INPUT_MODE: ${{ inputs.build_mode }}
+        run: |
+          python3 .github/scripts/zwrt-build-plan.py plan \
+            --target "$INPUT_TARGET" \
+            --devices "$INPUT_DEVICES" \
+            --mode "$INPUT_MODE" \
+            --github-output "$GITHUB_OUTPUT" \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros,include_file_ctime,include_file_mtime
+      CCACHE_MAXSIZE: 4G
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Configure runner hostname (ubuntu) and build user (actions)
+        run: |
+          if ! grep -qE '^127\.0\.1\.1[[:space:]]+ubuntu(\s|$)' /etc/hosts; then
+            echo '127.0.1.1 ubuntu' | sudo tee -a /etc/hosts >/dev/null
+          fi
+          sudo hostnamectl set-hostname ubuntu
+          if ! id -u actions >/dev/null 2>&1; then
+            sudo useradd -m -s /bin/bash actions
+          fi
+          sudo usermod -aG sudo actions
+          echo 'actions ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/actions >/dev/null
+          sudo chmod 0440 /etc/sudoers.d/actions
+          echo "Hostname: $(hostname)"
+          echo "Build user: $(sudo -u actions -H whoami) ($(id actions))"
+
+      - name: Reclaim runner disk space (if < 60 GiB free)
+        run: |
+          df -h /
+          AVAIL_GB=$(df -BG --output=avail / | tail -1 | tr -d 'G ')
+          if [ "${AVAIL_GB}" -lt 60 ]; then
+            echo "Only ${AVAIL_GB} GiB free; removing unused runner toolchains..."
+            sudo rm -rf \
+              /usr/share/dotnet \
+              /usr/local/lib/android \
+              /opt/ghc \
+              /opt/hostedtoolcache/CodeQL \
+              /usr/local/share/boost \
+              /usr/local/share/powershell
+            sudo apt-get clean
+            echo "=== Disk space after cleanup ==="
+            df -h /
+          else
+            echo "[OK] ${AVAIL_GB} GiB free; skipping disk cleanup."
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install OpenWrt build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar file flex \
+            gawk gcc-multilib g++-multilib genisoimage gettext git gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libdw-dev libelf-dev libglib2.0-dev \
+            libgmp3-dev libgnutls28-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
+            libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev lld llvm \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-docutils \
+            python3-pip python3-ply python3-pyelftools python3-setuptools qemu-utils \
+            re2c rsync scons squashfs-tools subversion swig texinfo time uglifyjs unzip \
+            upx-ucl wget xmlto xsltproc xxd zlib1g-dev zstd
+
+      - name: Restore dl/ source tarballs cache
+        id: restore-dl
+        if: ${{ inputs.enable_ccache }}
+        uses: actions/cache/restore@v6
+        with:
+          path: dl
+          key: zwrt-dl-${{ matrix.target }}-${{ matrix.subtarget }}-${{ hashFiles('feeds.conf.default', 'target/linux/generic/kernel-7.3') }}${{ inputs.all_kmods && '-allkmods' || '' }}
+          restore-keys: |
+            zwrt-dl-${{ matrix.target }}-${{ matrix.subtarget }}-
+            zwrt-dl-
+
+      - name: Hand over workspace ownership to actions
+        run: |
+          # GitHub-hosted runners keep /home/runner at 0750 (runner:docker);
+          # grant traverse (+x) only on ancestor directories so `actions` can reach the workspace.
+          DIR="$GITHUB_WORKSPACE"
+          while [ "$DIR" != "/" ]; do
+            DIR=$(dirname "$DIR")
+            if [ -d "$DIR" ] && [ "$DIR" != "/" ]; then
+              sudo chmod a+x "$DIR"
+            fi
+          done
+          mkdir -p dl .ccache
+          sudo chown -R actions:actions "$GITHUB_WORKSPACE"
+          sudo -u actions -H bash -euo pipefail -c '
+            cd /tmp
+            git config --global --add safe.directory "$1"
+            test -r "$1/Makefile"
+            echo "[OK] actions@ubuntu can access workspace at $1 (HEAD=$(git -C "$1" rev-parse --short=8 HEAD))"
+          ' _ "$GITHUB_WORKSPACE"
+
+      - name: Update and install feeds (as actions@ubuntu)
+        env:
+          INPUT_EXTRA_FEEDS: ${{ inputs.extra_feeds }}
+        run: |
+          sudo -u actions -H env \
+            INPUT_EXTRA_FEEDS="$INPUT_EXTRA_FEEDS" \
+            bash -euo pipefail -c '
+              cd "$1"
+              if [ -n "${INPUT_EXTRA_FEEDS:-}" ]; then
+                python3 .github/scripts/zwrt-build-plan.py append-feeds \
+                  --feeds-file feeds.conf.default \
+                  --extra-feeds "$INPUT_EXTRA_FEEDS"
+              fi
+              echo "Running feeds update/install as $(whoami)@$(hostname)"
+              ./scripts/feeds update -a
+              ./scripts/feeds install -a
+            ' _ "$GITHUB_WORKSPACE"
+
+      - name: Generate .config and run make defconfig (as actions@ubuntu)
+        id: defconfig
+        env:
+          JOB_TARGET: ${{ matrix.target }}
+          JOB_SUBTARGET: ${{ matrix.subtarget }}
+          JOB_DEVICES: ${{ matrix.devices }}
+          INPUT_EXTRA_PACKAGES: ${{ inputs.extra_packages }}
+          INPUT_EXTRA_CONFIG: ${{ inputs.extra_config }}
+          INPUT_ENABLE_CCACHE: ${{ inputs.enable_ccache }}
+          INPUT_ALL_KMODS: ${{ inputs.all_kmods }}
+        run: |
+          sudo -u actions -H env \
+            JOB_TARGET="$JOB_TARGET" \
+            JOB_SUBTARGET="$JOB_SUBTARGET" \
+            JOB_DEVICES="$JOB_DEVICES" \
+            INPUT_EXTRA_PACKAGES="$INPUT_EXTRA_PACKAGES" \
+            INPUT_EXTRA_CONFIG="$INPUT_EXTRA_CONFIG" \
+            INPUT_ENABLE_CCACHE="$INPUT_ENABLE_CCACHE" \
+            INPUT_ALL_KMODS="$INPUT_ALL_KMODS" \
+            bash -euo pipefail -c '
+              cd "$1"
+              python3 .github/scripts/zwrt-build-plan.py gen-config \
+                --target "$JOB_TARGET" \
+                --subtarget "$JOB_SUBTARGET" \
+                --devices "$JOB_DEVICES" \
+                --output .config \
+                --extra-packages "$INPUT_EXTRA_PACKAGES" \
+                --extra-config "$INPUT_EXTRA_CONFIG" \
+                --enable-ccache "$INPUT_ENABLE_CCACHE" \
+                --all-kmods "$INPUT_ALL_KMODS" \
+                --build-user actions \
+                --build-host ubuntu
+              echo "=== Generated seed .config ==="
+              cat .config
+              make defconfig
+              echo "=== Expanded target & kernel build identity check ==="
+              grep -E "^CONFIG_(TARGET_|KERNEL_BUILD_|CCACHE|ALL_KMODS)" .config | head -n 60
+            ' _ "$GITHUB_WORKSPACE"
+
+      - name: Compute toolchain cache key
+        id: toolchain-key
+        if: ${{ inputs.enable_ccache }}
+        env:
+          JOB_TARGET: ${{ matrix.target }}
+          JOB_SUBTARGET: ${{ matrix.subtarget }}
+        run: |
+          python3 .github/scripts/zwrt-build-plan.py toolchain-key \
+            --target "$JOB_TARGET" \
+            --subtarget "$JOB_SUBTARGET" \
+            --config .config \
+            --github-output "$GITHUB_OUTPUT"
+          mkdir -p "$GITHUB_WORKSPACE/staging_dir" "$GITHUB_WORKSPACE/.ccache"
+          sudo chown -R "$(id -un):$(id -gn)" "$GITHUB_WORKSPACE/staging_dir" "$GITHUB_WORKSPACE/.ccache"
+
+      - name: Restore precompiled toolchain cache
+        id: restore-toolchain
+        if: ${{ inputs.enable_ccache }}
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/toolchain-*
+          key: ${{ steps.toolchain-key.outputs.key }}
+
+      - name: Restore CCache
+        id: restore-ccache
+        if: ${{ inputs.enable_ccache }}
+        uses: actions/cache/restore@v6
+        with:
+          path: .ccache
+          key: zwrt-ccache-v2-${{ matrix.target }}-${{ matrix.subtarget }}-${{ steps.toolchain-key.outputs.hash }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.job_id }}
+          restore-keys: |
+            zwrt-ccache-v2-${{ matrix.target }}-${{ matrix.subtarget }}-${{ steps.toolchain-key.outputs.hash }}-
+
+      - name: Finalize restored toolchain & CCache state
+        id: toolchain-state
+        if: ${{ inputs.enable_ccache }}
+        env:
+          CACHE_HIT: ${{ steps.restore-toolchain.outputs.cache-hit }}
+          TOOLS_STAMP: ${{ steps.toolchain-key.outputs.tools_stamp }}
+          TOOLCHAIN_STAMP: ${{ steps.toolchain-key.outputs.toolchain_stamp }}
+          TOOLCHAIN_DIR: ${{ steps.toolchain-key.outputs.toolchain_dir }}
+        run: |
+          sudo chown -R actions:actions "$GITHUB_WORKSPACE/staging_dir" "$GITHUB_WORKSPACE/.ccache"
+          sudo -u actions -H env \
+            CCACHE_DIR="$GITHUB_WORKSPACE/.ccache" \
+            CCACHE_MAXSIZE="$CCACHE_MAXSIZE" \
+            bash -euo pipefail -c '
+              CCACHE_BIN="$1/staging_dir/host/bin/ccache"
+              [ -x "$CCACHE_BIN" ] || CCACHE_BIN=ccache
+              "$CCACHE_BIN" -M "$CCACHE_MAXSIZE" >/dev/null || true
+              "$CCACHE_BIN" -z >/dev/null || true
+            ' _ "$GITHUB_WORKSPACE"
+
+          if [ "$CACHE_HIT" = "true" ] \
+            && [ -f "$TOOLS_STAMP" ] \
+            && [ -f "$TOOLCHAIN_STAMP" ] \
+            && [ -f "$TOOLCHAIN_DIR/stamp/.gcc_final_installed" ] \
+            && [ -f "$TOOLCHAIN_DIR/info.mk" ]; then
+            sudo -u actions -H env \
+              TOOLS_STAMP="$TOOLS_STAMP" \
+              TOOLCHAIN_STAMP="$TOOLCHAIN_STAMP" \
+              TOOLCHAIN_DIR="$TOOLCHAIN_DIR" \
+              bash -euo pipefail -c '
+                cd "$1"
+                mkdir -p build_dir/host/stamp
+                # Refresh stamp mtimes in dependency order so OpenWrt scripts/timestamp.pl
+                # treats restored host tools & toolchain as newer than checked-out sources.
+                touch -c staging_dir/host/.prereq-build staging_dir/host/.prepared
+                find staging_dir/host/stamp -maxdepth 1 -type f -exec touch {} +
+                touch "$TOOLS_STAMP"
+                touch -c "$TOOLCHAIN_DIR/info.mk"
+                find "$TOOLCHAIN_DIR/stamp" -maxdepth 1 -type f ! -name .toolchain_compile -exec touch {} +
+                touch "$TOOLCHAIN_STAMP"
+              ' _ "$GITHUB_WORKSPACE"
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "[OK] Restored precompiled host tools & toolchain; skipping tools/toolchain compile."
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "[INFO] Precompiled toolchain cache miss (or incomplete); will build and cache tools & toolchain."
+          fi
+
+      - name: Prepare optional SR7420 external boot blobs
+        id: sr7420
+        if: ${{ matrix.has_sr7420 }}
+        env:
+          SR7420_UBOOT_BIN_B64: ${{ secrets.SR7420_UBOOT_BIN_B64 }}
+          SR7420_HEADER_BIN_B64: ${{ secrets.SR7420_HEADER_BIN_B64 }}
+        run: |
+          if [ -n "$SR7420_UBOOT_BIN_B64" ] && [ -n "$SR7420_HEADER_BIN_B64" ]; then
+            BLOB_DIR="/tmp/sr7420-blobs"
+            sudo mkdir -p "$BLOB_DIR"
+            printf '%s' "$SR7420_UBOOT_BIN_B64" | base64 -d | sudo tee "${BLOB_DIR}/sr7420-uboot.bin" >/dev/null
+            printf '%s' "$SR7420_HEADER_BIN_B64" | base64 -d | sudo tee "${BLOB_DIR}/sr7420-header.bin" >/dev/null
+            sudo chown -R actions:actions "$BLOB_DIR"
+            sudo chmod 0600 "${BLOB_DIR}/sr7420-uboot.bin" "${BLOB_DIR}/sr7420-header.bin"
+            echo "present=true" >> "$GITHUB_OUTPUT"
+            echo "uboot_bin=${BLOB_DIR}/sr7420-uboot.bin" >> "$GITHUB_OUTPUT"
+            echo "header_bin=${BLOB_DIR}/sr7420-header.bin" >> "$GITHUB_OUTPUT"
+            echo "[OK] Decoded SR7420 external boot blobs from repository secrets."
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            echo "uboot_bin=" >> "$GITHUB_OUTPUT"
+            echo "header_bin=" >> "$GITHUB_OUTPUT"
+            echo "[INFO] SR7420 secrets not configured; zte_zxslc-sr7420 will skip sysupgrade.bin per build-guide.md."
+          fi
+
+      - name: Download package sources (as actions@ubuntu)
+        run: |
+          sudo -u actions -H bash -euo pipefail -c '
+            cd "$1"
+            make download -j"$(nproc)" || make download -j1 V=s
+            BAD_DL=$(find dl -maxdepth 1 -type f -size -1024c -print -delete)
+            if [ -n "$BAD_DL" ]; then
+              echo "::warning::Removed truncated/corrupt <1 KiB file(s) from dl/; retrying download..."
+              make download -j1 V=s
+            fi
+          ' _ "$GITHUB_WORKSPACE"
+
+      - name: Build tools & toolchain (on cache miss)
+        id: build-toolchain
+        if: ${{ inputs.enable_ccache && steps.toolchain-state.outputs.ready != 'true' }}
+        env:
+          TOOLS_STAMP: ${{ steps.toolchain-key.outputs.tools_stamp }}
+          TOOLCHAIN_STAMP: ${{ steps.toolchain-key.outputs.toolchain_stamp }}
+          TOOLCHAIN_DIR: ${{ steps.toolchain-key.outputs.toolchain_dir }}
+        run: |
+          sudo -u actions -H env \
+            TOOLS_STAMP="$TOOLS_STAMP" \
+            TOOLCHAIN_STAMP="$TOOLCHAIN_STAMP" \
+            TOOLCHAIN_DIR="$TOOLCHAIN_DIR" \
+            CCACHE_DIR="$GITHUB_WORKSPACE/.ccache" \
+            CCACHE_MAXSIZE="$CCACHE_MAXSIZE" \
+            CCACHE_COMPILERCHECK="$CCACHE_COMPILERCHECK" \
+            CCACHE_SLOPPINESS="$CCACHE_SLOPPINESS" \
+            bash -euo pipefail -c '
+              cd "$1"
+              echo "Building host tools & cross-toolchain as $(whoami)@$(hostname) with $(nproc) threads"
+              if ! make -j"$(nproc)" "$TOOLCHAIN_STAMP"; then
+                echo "::warning::Parallel toolchain build failed; re-running with -j1 V=s for diagnostics..."
+                make -j1 V=s "$TOOLCHAIN_STAMP"
+              fi
+              for req in "$TOOLS_STAMP" "$TOOLCHAIN_STAMP" "$TOOLCHAIN_DIR/stamp/.gcc_final_installed"; do
+                if [ ! -f "$req" ]; then
+                  echo "::error::Expected toolchain stamp missing after build: $req"
+                  ls -la staging_dir/host/stamp "$TOOLCHAIN_DIR/stamp" || true
+                  exit 1
+                fi
+              done
+            ' _ "$GITHUB_WORKSPACE"
+          sudo chown -R "$(id -un):$(id -gn)" "$GITHUB_WORKSPACE/staging_dir/host" "$TOOLCHAIN_DIR"
+
+      - name: Save precompiled toolchain cache
+        if: ${{ inputs.enable_ccache && steps.toolchain-state.outputs.ready != 'true' && steps.build-toolchain.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/toolchain-*
+          key: ${{ steps.toolchain-key.outputs.key }}
+
+      - name: Restore toolchain ownership to actions
+        if: ${{ always() && inputs.enable_ccache && steps.toolchain-state.outputs.ready != 'true' }}
+        run: |
+          if [ -d "$GITHUB_WORKSPACE/staging_dir" ]; then
+            sudo chown -R actions:actions "$GITHUB_WORKSPACE/staging_dir"
+          fi
+
+      - name: Compile firmware (as actions@ubuntu)
+        env:
+          SR7420_UBOOT_BIN: ${{ steps.sr7420.outputs.uboot_bin || '' }}
+          SR7420_HEADER_BIN: ${{ steps.sr7420.outputs.header_bin || '' }}
+          INPUT_ENABLE_CCACHE: ${{ inputs.enable_ccache }}
+        run: |
+          sudo -u actions -H env \
+            SR7420_UBOOT_BIN="$SR7420_UBOOT_BIN" \
+            SR7420_HEADER_BIN="$SR7420_HEADER_BIN" \
+            INPUT_ENABLE_CCACHE="$INPUT_ENABLE_CCACHE" \
+            CCACHE_MAXSIZE="$CCACHE_MAXSIZE" \
+            CCACHE_COMPILERCHECK="$CCACHE_COMPILERCHECK" \
+            CCACHE_SLOPPINESS="$CCACHE_SLOPPINESS" \
+            bash -euo pipefail -c '
+              cd "$1"
+              if [ "$INPUT_ENABLE_CCACHE" = "true" ]; then
+                export CCACHE_DIR="$1/.ccache"
+              fi
+              echo "Compiling as $(whoami)@$(hostname) with $(nproc) threads"
+              MAKE_EXTRA=()
+              if [ -n "${SR7420_UBOOT_BIN:-}" ] && [ -n "${SR7420_HEADER_BIN:-}" ]; then
+                MAKE_EXTRA+=(SR7420_UBOOT_BIN="$SR7420_UBOOT_BIN" SR7420_HEADER_BIN="$SR7420_HEADER_BIN")
+              fi
+              if ! make -j"$(nproc)" "${MAKE_EXTRA[@]}"; then
+                echo "::warning::Parallel build failed; re-running with -j1 V=s for diagnostics..."
+                make -j1 V=s "${MAKE_EXTRA[@]}"
+              fi
+            ' _ "$GITHUB_WORKSPACE"
+
+      - name: Show CCache statistics
+        if: ${{ always() && inputs.enable_ccache }}
+        run: |
+          if [ -d "$GITHUB_WORKSPACE/.ccache" ]; then
+            echo "=== CCache statistics ==="
+            CCACHE_BIN="$GITHUB_WORKSPACE/staging_dir/host/bin/ccache"
+            [ -x "$CCACHE_BIN" ] || CCACHE_BIN=ccache
+            sudo -u actions -H env CCACHE_DIR="$GITHUB_WORKSPACE/.ccache" "$CCACHE_BIN" -s || true
+            echo "=== Cache directory sizes ==="
+            du -sh "$GITHUB_WORKSPACE/dl" "$GITHUB_WORKSPACE/.ccache" "$GITHUB_WORKSPACE/staging_dir/host" "$GITHUB_WORKSPACE"/staging_dir/toolchain-* 2>/dev/null || true
+          fi
+
+      - name: Collect firmware images and checksums (as actions@ubuntu)
+        env:
+          JOB_ID: ${{ matrix.job_id }}
+          JOB_TARGET: ${{ matrix.target }}
+          JOB_SUBTARGET: ${{ matrix.subtarget }}
+          JOB_DEVICES: ${{ matrix.devices }}
+          SR7420_PRESENT: ${{ steps.sr7420.outputs.present || 'false' }}
+          INPUT_ALL_KMODS: ${{ inputs.all_kmods }}
+        run: |
+          sudo -u actions -H env \
+            JOB_ID="$JOB_ID" \
+            JOB_TARGET="$JOB_TARGET" \
+            JOB_SUBTARGET="$JOB_SUBTARGET" \
+            JOB_DEVICES="$JOB_DEVICES" \
+            SR7420_PRESENT="$SR7420_PRESENT" \
+            INPUT_ALL_KMODS="$INPUT_ALL_KMODS" \
+            bash -euo pipefail -c '
+              cd "$1"
+              python3 .github/scripts/zwrt-build-plan.py collect \
+                --target "$JOB_TARGET" \
+                --subtarget "$JOB_SUBTARGET" \
+                --devices "$JOB_DEVICES" \
+                --job-id "$JOB_ID" \
+                --out-dir "dist/${JOB_ID}" \
+                --sr7420-blobs-present "$SR7420_PRESENT" \
+                --all-kmods "$INPUT_ALL_KMODS"
+            ' _ "$GITHUB_WORKSPACE"
+
+      - name: Clean temporary blobs and restore workspace ownership
+        id: cleanup
+        if: always()
+        run: |
+          sudo rm -rf /tmp/sr7420-blobs
+          sudo chown -R "$(id -un):$(id -gn)" "$GITHUB_WORKSPACE"
+          if [ -d "$GITHUB_WORKSPACE/dl" ] && [ -n "$(ls -A "$GITHUB_WORKSPACE/dl" 2>/dev/null)" ]; then
+            echo "has_dl=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_dl=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -d "$GITHUB_WORKSPACE/.ccache" ] && [ -n "$(ls -A "$GITHUB_WORKSPACE/.ccache" 2>/dev/null)" ]; then
+            echo "has_ccache=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_ccache=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save dl/ source tarballs cache (even on failure)
+        if: ${{ always() && inputs.enable_ccache && steps.restore-dl.outputs.cache-hit != 'true' && steps.cleanup.outputs.has_dl == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: dl
+          key: ${{ steps.restore-dl.outputs.cache-primary-key }}
+
+      - name: Save CCache (even on failure)
+        if: ${{ always() && inputs.enable_ccache && steps.restore-ccache.outputs.cache-hit != 'true' && steps.cleanup.outputs.has_ccache == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: .ccache
+          key: ${{ steps.restore-ccache.outputs.cache-primary-key }}
+
+      - name: Publish job summary
+        if: success()
+        env:
+          JOB_ID: ${{ matrix.job_id }}
+        run: |
+          cat "dist/${JOB_ID}/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware artifact
+        if: success()
+        uses: actions/upload-artifact@v7
+        with:
+          name: zwrt-firmware-${{ matrix.job_id }}-${{ needs.plan.outputs.short_sha }}
+          path: dist/${{ matrix.job_id }}/
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: [plan, build]
+    if: ${{ inputs.publish_release && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download all firmware artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: downloaded-artifacts
+          pattern: zwrt-firmware-*
+
+      - name: Aggregate firmware assets and generate release notes
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+          SHORT_SHA: ${{ needs.plan.outputs.short_sha }}
+          RESOLVED_SCOPE: ${{ needs.plan.outputs.resolved_scope }}
+          INPUT_MODE: ${{ inputs.build_mode }}
+        run: |
+          python3 .github/scripts/zwrt-build-plan.py release-notes \
+            --artifacts-dir downloaded-artifacts \
+            --upload-dir release-upload \
+            --notes-out release-meta/RELEASE_NOTES.md \
+            --tag "$RELEASE_TAG" \
+            --commit "$SHORT_SHA" \
+            --scope "$RESOLVED_SCOPE" \
+            --mode "$INPUT_MODE"
+          cat release-meta/RELEASE_NOTES.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Updating existing release ${RELEASE_TAG}..."
+            gh release edit "$RELEASE_TAG" \
+              --title "ZWRT Firmware ${RELEASE_TAG}" \
+              --notes-file release-meta/RELEASE_NOTES.md
+            gh release upload "$RELEASE_TAG" release-upload/* --clobber
+          else
+            echo "Creating new release ${RELEASE_TAG}..."
+            gh release create "$RELEASE_TAG" release-upload/* \
+              --title "ZWRT Firmware ${RELEASE_TAG}" \
+              --notes-file release-meta/RELEASE_NOTES.md
+          fi
