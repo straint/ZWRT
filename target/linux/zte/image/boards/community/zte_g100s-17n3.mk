@@ -38,7 +38,7 @@ define Device/zte_g100s-17n3
 	zte-fttrd \
 	luci-app-zte-fttr \
 	$(ZTE_WIFI_MESH_PACKAGES)
-  IMAGES :=
+  IMAGES := sysupgrade.bin
   SUPPORTED_DEVICES := zte,g100s-17n3 zte,zxen-g100s-17n3
 endef
 TARGET_DEVICES += zte_g100s-17n3
