@@ -34,6 +34,22 @@ function parseJsonSafe(text, fallback) {
 	}
 }
 
+function parseOnlineCpus(text) {
+	var ranges = String(text || '').trim().split(',');
+	var cpus = [];
+	for (var i = 0; i < ranges.length; i++) {
+		var m = /^(\d+)(?:-(\d+))?$/.exec(ranges[i]);
+		if (!m)
+			return [];
+		var first = Number(m[1]), last = Number(m[2] || m[1]);
+		if (first > last || last >= 1024 || (cpus.length && first <= cpus[cpus.length - 1]))
+			return [];
+		for (var cpu = first; cpu <= last; cpu++)
+			cpus.push(cpu);
+	}
+	return cpus;
+}
+
 function execIptvCtl(subcmd) {
 	return fs.exec('/usr/sbin/zte-iptv-ctl', [ subcmd ]).then(function(res) {
 		var code = (res && typeof res.code === 'number') ? res.code : 0;
@@ -675,6 +691,7 @@ return view.extend({
 	},
 
 	load: function() {
+		var self = this;
 		ensureStylesheet();
 		if (typeof window !== 'undefined' && window.location && window.location.hash) {
 			var h = window.location.hash.replace(/^#/, '');
@@ -686,8 +703,10 @@ return view.extend({
 			uci.load('zte_omcproxy').catch(function() { return null; }),
 			uci.load('zte_msd').catch(function() { return null; }),
 			this.fetchStatus(),
-			uci.load('network')
+			uci.load('network'),
+			fs.read('/sys/devices/system/cpu/online').catch(function() { return ''; })
 		]).then(function(res) {
+			self.onlineCpus = parseOnlineCpus(res[5]);
 			if (!uci.get('zte_iptv', 'main'))
 				uci.add('zte_iptv', 'iptv', 'main');
 			if (uci.sections('zte_omcproxy') && !uci.get('zte_omcproxy', 'main'))
@@ -2014,7 +2033,7 @@ return view.extend({
 		o.depends('mode', 'ipoe_bridge');
 
 		o = s.taboption('basic', form.Flag, 'bridge_igmp_snooping', _('二层桥接启用 IGMP Snooping'),
-			_('默认关闭（纯二层透传，且关闭网桥自带查询器），与原厂光猫桥接一致，可避免双 VLAN 组播或局端 OLT 查询器场景下直播黑屏。仅在 br-iptv 绑定多个 LAN 口且需按端口隔离组播流时开启；开启后仍会自动关闭自带 Querier 并将上游 VLAN 固定为组播路由口。'));
+			_('默认关闭（纯二层透传，且关闭网桥自带查询器），与标准光猫二层桥接行为一致，可避免双 VLAN 组播或局端 OLT 查询器场景下直播黑屏。仅在 br-iptv 绑定多个 LAN 口且需按端口隔离组播流时开启；开启后仍会自动关闭自带 Querier 并将上游 VLAN 固定为组播路由口。'));
 		o.default = '0';
 		o.rmempty = false;
 		o.depends('mode', 'ipoe_bridge');
@@ -2396,13 +2415,19 @@ return view.extend({
 		o.default = '0';
 
 		o = s.taboption('hub', form.ListValue, 'bind_cpu', _('CPU 核心亲和性绑定'),
-			_('推荐“自动避开网卡 RX 中断核”，启动时自动读取网卡 RX IRQ 所在核并将转发进程绑定至空闲核，避免高码率 4K 组播下与网卡软中断同核争抢导致丢包。'));
+			_('自动模式在启动时优先避开网卡 RX 中断核，否则选择第二个在线核心。无法确认目标核心在线时由系统调度。'));
 		o.value('auto', _('自动避开网卡 RX 中断核（推荐）'));
 		o.value('0', _('不绑定（系统自动调度）'));
-		o.value('cpu0', _('绑定至 CPU0'));
-		o.value('1', _('绑定至 CPU1'));
-		o.value('2', _('绑定至 CPU2'));
-		o.value('3', _('绑定至 CPU3'));
+		var saved = uci.get('zte_msd', 'main', 'bind_cpu');
+		var pinned = saved !== '0' && /^(?:cpu)?(\d+)$/.exec(saved);
+		var cpus = this.onlineCpus || [];
+		cpus.forEach(function(cpu) {
+			// Keep an existing cpuN spelling when saving unrelated settings.
+			var key = pinned && Number(pinned[1]) === cpu ? saved : (cpu === 0 ? 'cpu0' : String(cpu));
+			o.value(key, _('绑定至 CPU%d').format(cpu));
+		});
+		if (pinned && cpus.indexOf(Number(pinned[1])) < 0)
+			o.value(saved, _('保留原设置（目标核心不可用，启动时重新检查）'));
 		o.default = 'auto';
 
 		o = s.taboption('fcc_rtsp', form.Flag, 'enable_fcc', _('启用运营商 FCC 快速切台引擎'),

@@ -10,6 +10,7 @@
 			],
 			"ubus": {
 				"luci.zmesh": [
+					"get_wifi_hint",
 					"get_dashboard",
 					"get_config",
 					"get_roam_status",
@@ -30,8 +31,7 @@
 		},
 		"write": {
 			"uci": [
-				"zmesh",
-				"wireless"
+				"zmesh"
 			],
 			"file": {
 				"/tmp/zmesh_fw_upload.bin": [

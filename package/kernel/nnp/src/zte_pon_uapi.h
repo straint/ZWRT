@@ -174,54 +174,6 @@ struct zte_pon_diag_snap {
 #define ZTE_PON_IOC_SET_MSK		_IOW(ZTE_PON_IOC_MAGIC, 0x03, struct zte_pon_msk)
 #define ZTE_PON_IOC_SET_DATAPATH	_IOW(ZTE_PON_IOC_MAGIC, 0x04, struct zte_pon_datapath)
 #define ZTE_PON_IOC_SET_AUTH_STATE	_IOW(ZTE_PON_IOC_MAGIC, 0x05, __u32)
-#define ZTE_PON_L2BR_STATUS_VERSION	2U
-#define ZTE_PON_MAX_L2BR_SLOTS		4U
-
-struct zte_pon_l2br_slot_info {
-	__u8  active;
-	__u8  vlan_filtered;
-	__u8  vlan_act;
-	__u8  pon_pcp;
-	__u8  lan_pcp;
-	__u8  tcont_idx;
-	__u8  lan_port_mask;
-	__u8  lan_tag_mask;
-	__u16 br_vid;
-	__u16 uni_vid;
-	__u16 wire_vid;
-	__u16 mcast_vid;
-	__u16 lan_vid;
-	__u16 gem_id;
-	__u16 usch_qid;
-	__u16 pon_tci;
-	__u16 lan_tci;
-	__u16 fdb_learned;
-	__u16 fdb_hw_active;
-	__s16 tx_mon_slot;
-	__s16 rx_mon_slot;
-	__u16 reserved;
-	__u32 ugem_cnt[4];
-	__u32 drsmt_cnt[2];
-	char  br_name[16];
-	char  pon_ifname[16];
-	char  mcast_ifname[16];
-	char  lan_ports[64];
-};
-
-struct zte_pon_l2br_status {
-	__u32 version;
-	__u8  ppu_armed;
-	__u8  vid_key_active;
-	__u8  active_wan_port;
-	__u8  active_count;
-	__u16 fdb_cache_used;
-	__u16 fdb_hw_programmed;
-	__u32 sdet_pon_in_ok;
-	__u32 sdet_pon_eop_out;
-	__u32 pon_sta_tx_pkts;
-	__u32 pon_sta_rx_pkts;
-	struct zte_pon_l2br_slot_info slots[ZTE_PON_MAX_L2BR_SLOTS];
-};
 
 #define ZTE_PON_EPON_CTRL_F_FEC_TX	(1U << 0)
 #define ZTE_PON_EPON_CTRL_F_FEC_RX	(1U << 1)
@@ -289,13 +241,13 @@ struct zte_pon_epon_info {
 
 #define ZTE_PON_MAX_PEERS		256U
 
-/* One ONU seen on this PON port, unique by serial number */
+/* NNP returns at most one record for this unit in the current epoch. */
 struct zte_pon_peer {
 	__u8  sn[8];            /* 4-byte vendor ID + 4-byte vendor-specific SN */
 	__u16 onu_id;           /* last ONU-ID the OLT assigned to this SN */
 	__u8  pon_mode;         /* enum zte_pon_mode it was seen in */
 	__u8  reserved;
-	__u32 reg_cnt;          /* registrations, repeated copies not counted */
+	__u32 reg_cnt;          /* accepted ONU-ID assignments, excluding repeats */
 	__u64 first_ns;         /* CLOCK_BOOTTIME */
 	__u64 last_ns;
 };
@@ -303,8 +255,9 @@ struct zte_pon_peer {
 struct zte_pon_peers {
 	__u64 epoch;            /* changes when the table starts over */
 	__u64 now_ns;           /* CLOCK_BOOTTIME of this snapshot */
-	__u32 assign_rx;        /* Assign_ONU-ID messages received */
-	__u32 assign_bad;       /* ... with a bad MIC, ONU-ID or SN */
+	__u32 assign_rx;        /* NNP counts accepted local assignments in this epoch */
+	/* NNP leaves the following four legacy counters at zero. */
+	__u32 assign_bad;       /* bad MIC, ONU-ID or SN */
 	__u32 foreign_rx;       /* PLOAM addressed to another ONU-ID */
 	__u32 unconfirmed;      /* SNs heard once without a valid MIC, not listed */
 	__u32 evicted;          /* entries dropped because the table was full */
@@ -314,7 +267,7 @@ struct zte_pon_peers {
 
 #define ZTE_PON_IOC_GET_OMCI_CAP	_IOR(ZTE_PON_IOC_MAGIC, 0x06, struct zte_pon_omci_cap)
 #define ZTE_PON_IOC_GET_DIAG_SNAP	_IOR(ZTE_PON_IOC_MAGIC, 0x07, struct zte_pon_diag_snap)
-#define ZTE_PON_IOC_GET_L2BR		_IOR(ZTE_PON_IOC_MAGIC, 0x08, struct zte_pon_l2br_status)
+/* 0x08 reserved (retired) */
 #define ZTE_PON_IOC_SET_EPON_CHURNING	_IOW(ZTE_PON_IOC_MAGIC, 0x09, struct zte_pon_epon_churning)
 #define ZTE_PON_IOC_SET_EPON_CTRL	_IOW(ZTE_PON_IOC_MAGIC, 0x0a, struct zte_pon_epon_ctrl)
 #define ZTE_PON_IOC_GET_EPON_INFO	_IOR(ZTE_PON_IOC_MAGIC, 0x0b, struct zte_pon_epon_info)

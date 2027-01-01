@@ -755,7 +755,7 @@ int nnp_drv_configure_port_attrs(struct nnp_driver *drv, uint8_t hw_port,
 		flags16 &= (uint16_t)(~NNP_SDT0_W1_FLAG_NAT66_MODE);
 	epoch16 = (uint16_t)(drv_le16(&drv->sdt0_mgr.rows[hw_port][14]) + 1U);
 
-	/* Preserve `word2[19:16]` (`roam_gen4`), `word2[23:22]` (`woe_chip_mode2`), `word2[25:24]` (`xlate_en`), & `word2[29:26]` (`tnl_rss/l2_bridge/non_ip_deny/comp_lan_0703`) */
+	/* Preserve `word2[19:16]` (`roam_gen4`), `word2[23:22]` (`woe_chip_mode2`), `word2[25:24]` (`xlate_en`), & `word2[30:26]` (`tnl_rss/l2_bridge/non_ip_deny/comp_lan_0703/strict_untagged`) */
 	{
 		const uint32_t preserve_w2 = NNP_NNP_SDT0_W2_ROAM_GEN4_MASK |
 					     NNP_XLATE_SDT0_W2_FTTR_PHYS_PORT_MASK |
@@ -765,7 +765,8 @@ int nnp_drv_configure_port_attrs(struct nnp_driver *drv, uint8_t hw_port,
 					     NNP_XLATE_SDT0_W2_TNL_RSS_EN |
 					     NNP_XLATE_SDT0_W2_L2_BRIDGE_EN |
 					     NNP_XLATE_SDT0_W2_L2_NON_IP_DENY |
-					     NNP_XLATE_SDT0_W2_COMP_LAN_0703;
+					     NNP_XLATE_SDT0_W2_COMP_LAN_0703 |
+					     NNP_FW_BF_SDT0_W2_L2_STRICT_UNTAGGED_MASK;
 		uint32_t old_w2 = drv_le32(&drv->sdt0_mgr.rows[hw_port][8]);
 		uint32_t eff_w2 = (old_w2 & preserve_w2) |
 				  (default_policer_id & ~preserve_w2);
@@ -880,17 +881,18 @@ int nnp_drv_set_port_woe_chip_mode(struct nnp_driver *drv, uint8_t hw_port,
 	return 0;
 }
 
-static int drv_sdt0_update_w2_bits(struct nnp_driver *drv, uint8_t hw_port,
-				   uint32_t clear_mask, uint32_t set_mask)
+static int drv_sdt0_update_port(struct nnp_driver *drv, uint8_t hw_port,
+				uint32_t clear_mask, uint32_t set_mask,
+				const uint16_t *vid, bool force)
 {
 	uint8_t row16[16];
-	uint16_t default_vid12, flags16, port_mtu16, epoch16;
+	uint16_t old_vid, default_vid12, flags16, port_mtu16, epoch16;
 	uint32_t cur_mask, old_w2, new_w2;
 	int rc;
 
 	if (!drv || !drv->fw_loaded || hw_port >= NNP_SDT0_MAX_PORTS ||
 	    (uint32_t)hw_port >= drv->manifest.hdr.sdt0_eram_depth ||
-	    !drv->sdt0_mgr.seeded[hw_port])
+	    !drv->sdt0_mgr.seeded[hw_port] || (vid && *vid >= 0x0fffU))
 		return -EINVAL;
 	if (!nnp_fw_manifest_ver_is_abi24(drv->manifest.hdr.abi_major,
 					  drv->manifest.hdr.abi_minor))
@@ -898,11 +900,12 @@ static int drv_sdt0_update_w2_bits(struct nnp_driver *drv, uint8_t hw_port,
 
 	old_w2 = drv_le32(&drv->sdt0_mgr.rows[hw_port][8]);
 	new_w2 = (old_w2 & ~clear_mask) | set_mask;
-	if (new_w2 == old_w2)
+	old_vid = drv_le16(&drv->sdt0_mgr.rows[hw_port][4]);
+	default_vid12 = vid ? *vid : old_vid;
+	if (!force && new_w2 == old_w2 && old_vid == default_vid12)
 		return 0;
 
 	cur_mask = drv->sdt0_mgr.active_feat_mask[hw_port];
-	default_vid12 = drv_le16(&drv->sdt0_mgr.rows[hw_port][4]);
 	flags16 = drv_le16(&drv->sdt0_mgr.rows[hw_port][6]);
 	port_mtu16 = drv_le16(&drv->sdt0_mgr.rows[hw_port][12]);
 	epoch16 = (uint16_t)(drv_le16(&drv->sdt0_mgr.rows[hw_port][14]) + 1U);
@@ -915,7 +918,8 @@ static int drv_sdt0_update_w2_bits(struct nnp_driver *drv, uint8_t hw_port,
 		return rc;
 	rc = drv_commit_and_verify_sdt0_row(drv, hw_port, row16);
 	if (rc != 0) {
-		if (drv->hw_ops.eram_write_row16) {
+		/* Do not re-enable the old bridge on a failed recovery write. */
+		if (!force && drv->hw_ops.eram_write_row16) {
 			(void)drv->hw_ops.eram_write_row16(
 				drv->hw_ctx,
 				drv->manifest.hdr.sdt0_eram_base_blk,
@@ -926,6 +930,13 @@ static int drv_sdt0_update_w2_bits(struct nnp_driver *drv, uint8_t hw_port,
 	nnp_sdt0_commit_shadow_row(&drv->sdt0_mgr, hw_port, cur_mask, row16);
 	drv->sdt0_toggle_commits++;
 	return 0;
+}
+
+static int drv_sdt0_update_w2_bits(struct nnp_driver *drv, uint8_t hw_port,
+				   uint32_t clear_mask, uint32_t set_mask)
+{
+	return drv_sdt0_update_port(drv, hw_port, clear_mask, set_mask,
+				    NULL, false);
 }
 
 int nnp_drv_set_port_xlate_enable(struct nnp_driver *drv, uint8_t hw_port,
@@ -947,6 +958,42 @@ int nnp_drv_set_port_l2_bridge_enable(struct nnp_driver *drv, uint8_t hw_port,
 				  nnp_fw_pack_sdt0_w2_l2_non_ip_deny(1U);
 
 	return drv_sdt0_update_w2_bits(drv, hw_port, mask, set_m);
+}
+
+int nnp_drv_set_port_default_vid(struct nnp_driver *drv, uint8_t hw_port,
+				 uint16_t default_vid12)
+{
+	return drv_sdt0_update_port(drv, hw_port, 0U, 0U,
+				    &default_vid12, false);
+}
+
+int nnp_drv_set_port_l2_config_ex(struct nnp_driver *drv, uint8_t hw_port,
+				  bool enable, bool comp_lan_0703,
+				  bool strict_untagged,
+				  uint16_t default_vid12, bool force)
+{
+	uint32_t mask = NNP_FW_BF_SDT0_W2_L2_BRIDGE_EN_MASK |
+			NNP_FW_BF_SDT0_W2_L2_NON_IP_DENY_MASK |
+			NNP_FW_BF_SDT0_W2_COMP_LAN_0703_MASK |
+			NNP_FW_BF_SDT0_W2_L2_STRICT_UNTAGGED_MASK;
+	uint32_t set_m = enable ? nnp_fw_pack_sdt0_w2_l2_bridge_en(1U) :
+				  nnp_fw_pack_sdt0_w2_l2_non_ip_deny(1U);
+
+	if (enable && comp_lan_0703)
+		set_m |= nnp_fw_pack_sdt0_w2_comp_lan_0703(1U);
+	if (enable && strict_untagged)
+		set_m |= nnp_fw_pack_sdt0_w2_l2_strict_untagged(1U);
+	return drv_sdt0_update_port(drv, hw_port, mask, set_m,
+				    &default_vid12, force);
+}
+
+int nnp_drv_set_port_l2_config(struct nnp_driver *drv, uint8_t hw_port,
+			       bool enable, bool comp_lan_0703,
+			       uint16_t default_vid12, bool force)
+{
+	return nnp_drv_set_port_l2_config_ex(drv, hw_port, enable,
+					     comp_lan_0703, false,
+					     default_vid12, force);
 }
 
 int nnp_drv_set_port_comp_lan_0703_enable(struct nnp_driver *drv,

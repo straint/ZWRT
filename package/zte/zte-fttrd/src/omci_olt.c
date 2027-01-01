@@ -550,8 +550,8 @@ static void omci_init_unis_from_mib(struct fttr_ctx *ctx, struct fttr_onu *onu)
 
 	if (cnt > FTTR_MAX_UNIS)
 		cnt = FTTR_MAX_UNIS;
-	if (cnt == 0U)
-		cnt = 2U; /* conservative 2x1G fallback when MIB upload yielded no ME 11 */
+	if (cnt == 0U && !onu->omci_has_veip)
+		cnt = 2U; /* conservative 2x1G fallback when MIB upload yielded neither ME 11 nor VEIP */
 	onu->uni_count = cnt;
 	for (uint8_t p = 0U; p < cnt; p++) {
 		onu->unis[p].link_up = false;

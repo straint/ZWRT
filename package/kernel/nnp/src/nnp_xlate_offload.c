@@ -261,6 +261,227 @@ void nnp_xlate_offload_on_fw_reload(struct nnp_kmod_priv *vpriv)
 				 msecs_to_jiffies(st->sweep_period_ms));
 }
 
+static bool nnp_xlate_nh_matches_port_mask(const struct nnp_driver *drv,
+					   u16 nh_idx9, u64 hw_port_mask)
+{
+	const struct nnp_nh_slot *nhs;
+
+	if (!drv || nh_idx9 == 0U || nh_idx9 > NNP_MAX_NH_INDEX)
+		return false;
+	nhs = &drv->zcam_ledger.nh_slots[nh_idx9];
+	return nhs->valid && nhs->spec.dst_port6 < 64U &&
+	       (hw_port_mask & BIT_ULL(nhs->spec.dst_port6)) != 0ULL;
+}
+
+static bool nnp_xlate_nh_matches_mac(const struct nnp_driver *drv,
+				     u16 nh_idx9, const u8 mac[6])
+{
+	const struct nnp_nh_slot *nhs;
+
+	if (!drv || !mac || nh_idx9 == 0U || nh_idx9 > NNP_MAX_NH_INDEX)
+		return false;
+	nhs = &drv->zcam_ledger.nh_slots[nh_idx9];
+	return nhs->valid && memcmp(nhs->spec.dmac, mac, 6U) == 0;
+}
+
+/* Caller holds `vpriv->base.datapath_lock`. */
+u32 nnp_xlate_offload_flush_ports_mask_count_locked(struct nnp_kmod_priv *vpriv,
+						    u64 hw_port_mask)
+{
+	struct nnp_xlate_offload_state *st;
+	u32 i, flushed = 0U;
+
+	if (!vpriv || hw_port_mask == 0ULL)
+		return 0U;
+	st = vpriv->xlate_offload;
+	if (!st || !vpriv->v2_drv || !vpriv->v2_drv->fw_loaded)
+		return 0U;
+	for (i = 0U; i < NNP_XLATE_MAX_PAIRS; ++i) {
+		const struct nnp_xlate_pair_entry *pe = &st->mgr.pairs[i];
+		bool hit = false;
+
+		if (!pe->occupied)
+			continue;
+		if (pe->has_46 &&
+		    ((pe->v4_in_port6 < 64U &&
+		      (hw_port_mask & BIT_ULL(pe->v4_in_port6)) != 0ULL) ||
+		     nnp_xlate_nh_matches_port_mask(vpriv->v2_drv,
+						    pe->nh_v6_idx9,
+						    hw_port_mask)))
+			hit = true;
+		if (pe->has_64 &&
+		    ((pe->v6_in_port6 < 64U &&
+		      (hw_port_mask & BIT_ULL(pe->v6_in_port6)) != 0ULL) ||
+		     nnp_xlate_nh_matches_port_mask(vpriv->v2_drv,
+						    pe->nh_v4_idx9,
+						    hw_port_mask)))
+			hit = true;
+		if (hit &&
+		    nnp_xlate_delete_pair(vpriv->v2_drv, &st->mgr,
+					  pe->pair_id) == 0)
+			flushed++;
+	}
+	WRITE_ONCE(vpriv->xlate_active_pairs, st->mgr.active_pairs);
+	return flushed;
+}
+
+/* Caller holds `vpriv->base.datapath_lock`. */
+void nnp_xlate_offload_flush_ports_mask_locked(struct nnp_kmod_priv *vpriv,
+					       u64 hw_port_mask)
+{
+	(void)nnp_xlate_offload_flush_ports_mask_count_locked(vpriv,
+							      hw_port_mask);
+}
+
+/* Caller holds `vpriv->base.datapath_lock`. */
+u32 nnp_xlate_offload_flush_mac_locked(struct nnp_kmod_priv *vpriv,
+				       const u8 mac[6], bool flush_all)
+{
+	struct nnp_xlate_offload_state *st;
+	u32 i, flushed = 0U;
+
+	if (!vpriv || (!flush_all && !mac))
+		return 0U;
+	st = vpriv->xlate_offload;
+	if (!st || !vpriv->v2_drv || !vpriv->v2_drv->fw_loaded)
+		return 0U;
+	for (i = 0U; i < NNP_XLATE_MAX_PAIRS; ++i) {
+		const struct nnp_xlate_pair_entry *pe = &st->mgr.pairs[i];
+		bool hit = flush_all;
+
+		if (!pe->occupied)
+			continue;
+		if (!hit) {
+			if (pe->has_46 &&
+			    nnp_xlate_nh_matches_mac(vpriv->v2_drv,
+						     pe->nh_v6_idx9, mac))
+				hit = true;
+			if (pe->has_64 &&
+			    nnp_xlate_nh_matches_mac(vpriv->v2_drv,
+						     pe->nh_v4_idx9, mac))
+				hit = true;
+		}
+		if (hit &&
+		    nnp_xlate_delete_pair(vpriv->v2_drv, &st->mgr,
+					  pe->pair_id) == 0)
+			flushed++;
+	}
+	WRITE_ONCE(vpriv->xlate_active_pairs, st->mgr.active_pairs);
+	return flushed;
+}
+
+/* Caller holds `vpriv->base.datapath_lock`. */
+u32 nnp_xlate_offload_flush_ip4_locked(struct nnp_kmod_priv *vpriv, u32 ip4_h)
+{
+	struct nnp_xlate_offload_state *st;
+	u32 i, flushed = 0U;
+
+	if (!vpriv || ip4_h == 0U)
+		return 0U;
+	st = vpriv->xlate_offload;
+	if (!st || !vpriv->v2_drv || !vpriv->v2_drv->fw_loaded)
+		return 0U;
+	for (i = 0U; i < NNP_XLATE_MAX_PAIRS; ++i) {
+		const struct nnp_xlate_pair_entry *pe = &st->mgr.pairs[i];
+
+		if (!pe->occupied)
+			continue;
+		if (pe->v4_sip == ip4_h || pe->v4_dip == ip4_h ||
+		    pe->new_v4_sip == ip4_h || pe->new_v4_dip == ip4_h) {
+			if (nnp_xlate_delete_pair(vpriv->v2_drv, &st->mgr,
+						  pe->pair_id) == 0)
+				flushed++;
+		}
+	}
+	WRITE_ONCE(vpriv->xlate_active_pairs, st->mgr.active_pairs);
+	return flushed;
+}
+
+/* Caller holds `vpriv->base.datapath_lock`. */
+u32 nnp_xlate_offload_flush_ip6_locked(struct nnp_kmod_priv *vpriv,
+				       const u32 ip6_h[4])
+{
+	struct nnp_xlate_offload_state *st;
+	u32 i, flushed = 0U;
+
+	if (!vpriv || !ip6_h)
+		return 0U;
+	st = vpriv->xlate_offload;
+	if (!st || !vpriv->v2_drv || !vpriv->v2_drv->fw_loaded)
+		return 0U;
+	for (i = 0U; i < NNP_XLATE_MAX_PAIRS; ++i) {
+		const struct nnp_xlate_pair_entry *pe = &st->mgr.pairs[i];
+
+		if (!pe->occupied)
+			continue;
+		if (memcmp(pe->local_v6, ip6_h, sizeof(pe->local_v6)) == 0 ||
+		    memcmp(pe->prefix96, ip6_h, sizeof(pe->prefix96)) == 0) {
+			if (nnp_xlate_delete_pair(vpriv->v2_drv, &st->mgr,
+						  pe->pair_id) == 0)
+				flushed++;
+		}
+	}
+	WRITE_ONCE(vpriv->xlate_active_pairs, st->mgr.active_pairs);
+	return flushed;
+}
+
+/* Read-only RAM shadow lookup for OP=TRACE (caller holds `datapath_lock`). */
+bool nnp_xlate_offload_trace_lookup_locked(const struct nnp_kmod_priv *vpriv,
+					   bool is_ipv6, u8 in_port, u8 proto,
+					   u32 sip4, u32 dip4,
+					   const u32 sip6[4], const u32 dip6[4],
+					   u16 sport, u16 dport,
+					   u8 *out_sdt_no, bool *out_in_ddr,
+					   u32 *out_pair_id, u16 *out_nh_idx9)
+{
+	const struct nnp_xlate_offload_state *st;
+	u32 i;
+
+	if (!vpriv)
+		return false;
+	st = vpriv->xlate_offload;
+	if (!st || !vpriv->v2_drv || !vpriv->v2_drv->fw_loaded)
+		return false;
+
+	for (i = 0U; i < NNP_XLATE_MAX_PAIRS; ++i) {
+		const struct nnp_xlate_pair_entry *pe = &st->mgr.pairs[i];
+
+		if (!pe->occupied || (proto != 0U && pe->proto != proto))
+			continue;
+		if (!is_ipv6 && pe->has_46 &&
+		    (in_port == 0U || pe->v4_in_port6 == in_port) &&
+		    pe->v4_sip == sip4 && pe->v4_dip == dip4 &&
+		    pe->v4_sport == sport && pe->v4_dport == dport) {
+			if (out_sdt_no)
+				*out_sdt_no = 10U;
+			if (out_in_ddr)
+				*out_in_ddr = pe->in_ddr_46 != 0U;
+			if (out_pair_id)
+				*out_pair_id = pe->pair_id;
+			if (out_nh_idx9)
+				*out_nh_idx9 = pe->nh_v6_idx9;
+			return true;
+		}
+		if (is_ipv6 && pe->has_64 &&
+		    (in_port == 0U || pe->v6_in_port6 == in_port) &&
+		    sip6 && dip6 &&
+		    memcmp(pe->local_v6, dip6, 16U) == 0 &&
+		    memcmp(pe->prefix96, sip6, 12U) == 0 &&
+		    pe->v6_sport == sport && pe->v6_dport == dport) {
+			if (out_sdt_no)
+				*out_sdt_no = 9U;
+			if (out_in_ddr)
+				*out_in_ddr = pe->in_ddr_64 != 0U;
+			if (out_pair_id)
+				*out_pair_id = pe->pair_id;
+			if (out_nh_idx9)
+				*out_nh_idx9 = pe->nh_v4_idx9;
+			return true;
+		}
+	}
+	return false;
+}
+
 static void nnp_xlate_uapi_to_nh(const struct nnp_xlate_nh *u,
 				 struct nnp_nh_spec *nh)
 {
@@ -277,6 +498,25 @@ static void nnp_xlate_uapi_to_nh(const struct nnp_xlate_nh *u,
 	nh->pon_qid9 = u->pon_qid9;
 	ether_addr_copy(nh->dmac, u->dmac);
 	ether_addr_copy(nh->smac, u->smac);
+}
+
+static void nnp_xlate_resolve_pon_nh(struct nnp_kmod_priv *vpriv,
+				     struct nnp_nh_spec *nh)
+{
+	u16 qid9 = 0U, gem_id = 0U;
+
+	if (!vpriv->base.has_pon_port || nh->pon_gem_id != 0U)
+		return;
+	if (!nh->pon_uplink && nh->dst_port6 != vpriv->base.pon_hw_port)
+		return;
+	if (nnp_pon_resolve_offload_uplink(&vpriv->base, nh->outer_tci,
+					   &qid9, &gem_id) != 0)
+		return;
+	nh->pon_uplink = 1U;
+	nh->pon_gem_id = gem_id;
+	nh->pon_llid0 = (gem_id == 0U) ? 1U : 0U;
+	if (nh->pon_qid9 == 0U || (nh->pon_llid0 && nh->pon_qid9 > 0x0fU))
+		nh->pon_qid9 = qid9;
 }
 
 static int nnp_xlate_apply_companion_nh(const struct nnp_priv *priv,
@@ -445,14 +685,22 @@ long nnp_xlate_offload_flow_op_ioctl(struct nnp_kmod_priv *vpriv,
 		ps->new_v4_dip = req->new_v4_dip;
 		nnp_xlate_uapi_to_nh(&req->nh_v6_egress, &ps->nh_v6_egress);
 		nnp_xlate_uapi_to_nh(&req->nh_v4_egress, &ps->nh_v4_egress);
+		nnp_xlate_resolve_pon_nh(vpriv, &ps->nh_v6_egress);
+		nnp_xlate_resolve_pon_nh(vpriv, &ps->nh_v4_egress);
 		ret = nnp_xlate_apply_companion_nh(&vpriv->base,
 						   ps->v4_in_port6,
 						   &ps->v4_ingress_vid12,
 						   &ps->nh_v6_egress);
+		if (!ret && ps->v4_ingress_vid12 == 0U)
+			ps->v4_ingress_vid12 = nnp_kmod_port_default_vid_get(
+				vpriv, ps->v4_in_port6);
 		if (!ret)
 			ret = nnp_xlate_apply_companion_nh(
 				&vpriv->base, ps->v6_in_port6,
 				&ps->v6_ingress_vid12, &ps->nh_v4_egress);
+		if (!ret && ps->v6_ingress_vid12 == 0U)
+			ps->v6_ingress_vid12 = nnp_kmod_port_default_vid_get(
+				vpriv, ps->v6_in_port6);
 		if (!ret)
 			ret = nnp_xlate_upsert_pair(vpriv->v2_drv, &st->mgr,
 						       ps, &pid, &mode);
@@ -482,10 +730,14 @@ long nnp_xlate_offload_flow_op_ioctl(struct nnp_kmod_priv *vpriv,
 		memcpy(s46->local_v6, req->local_v6, sizeof(s46->local_v6));
 		memcpy(s46->prefix96, req->prefix96, sizeof(s46->prefix96));
 		nnp_xlate_uapi_to_nh(&req->nh_v6_egress, &st->nh_scratch);
+		nnp_xlate_resolve_pon_nh(vpriv, &st->nh_scratch);
 		ret = nnp_xlate_apply_companion_nh(&vpriv->base,
 						   req->v4_in_port6,
 						   &s46->ingress_vid12,
 						   &st->nh_scratch);
+		if (!ret && s46->ingress_vid12 == 0U)
+			s46->ingress_vid12 = nnp_kmod_port_default_vid_get(
+				vpriv, req->v4_in_port6);
 		if (!ret)
 			ret = nnp_xlate_upsert_46_only(
 				vpriv->v2_drv, &st->mgr, req->v4_in_port6,
@@ -517,10 +769,14 @@ long nnp_xlate_offload_flow_op_ioctl(struct nnp_kmod_priv *vpriv,
 		s64->is_stateful_nat64 = !!(req->flags & NNP_XLATE_F_STATEFUL_NAT64);
 		s64->ip_id_seed16 = req->ip_id_seed16;
 		nnp_xlate_uapi_to_nh(&req->nh_v4_egress, &st->nh_scratch);
+		nnp_xlate_resolve_pon_nh(vpriv, &st->nh_scratch);
 		ret = nnp_xlate_apply_companion_nh(&vpriv->base,
 						   req->v6_in_port6,
 						   &s64->ingress_vid12,
 						   &st->nh_scratch);
+		if (!ret && s64->ingress_vid12 == 0U)
+			s64->ingress_vid12 = nnp_kmod_port_default_vid_get(
+				vpriv, req->v6_in_port6);
 		if (!ret)
 			ret = nnp_xlate_upsert_64_only(
 				vpriv->v2_drv, &st->mgr, req->v6_in_port6,
