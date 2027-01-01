@@ -239,7 +239,15 @@
 	opsd-gpios = <&gpio2 1 GPIO_ACTIVE_LOW>;
 };
 
+/*
+ * The wifi-3v3 rail enable is wired to pad 54 (gpio3.6 / p3-11), which is
+ * also SPIFC's SIO0. Pulse it as a GPIO before selecting the "active" SPIFC
+ * pinctrl state so the rail latches on and p3-11 returns to SIO0.
+ */
 &spifc {
+	pinctrl-names = "active";
+	pinctrl-0 = <&spifc_pins>;
+	wifi-3v3-gpios = <&gpio3 6 GPIO_ACTIVE_HIGH>;
 	spi-max-frequency = <104000000>;
 	status = "okay";
 
@@ -379,4 +387,55 @@
 &woe {
 	memory-region = <&woe_ddr_reserved>;
 	status = "okay";
+};
+
+/*
+ * Wi-Fi PERST# (gpio1.9), 1.8V (gpio2.3), and 1.0V (gpio3.0) rail enables,
+ * matching HX5-FM1Pro / CMCC G7615 V1 board wiring. The shared 3.3V enable
+ * (gpio3.6 / p3-11) is pulsed by &spifc above before reclaiming the pad as
+ * SIO0 instead of being hogged.
+ */
+&gpio1 {
+	wifi-perst-hog {
+		gpio-hog;
+		gpios = <9 0>;
+		output-high;
+		line-name = "wifi-perst-enable";
+	};
+};
+
+&gpio2 {
+	wifi-1v8-hog {
+		gpio-hog;
+		gpios = <3 0>;
+		output-high;
+		line-name = "wifi-1v8-enable";
+	};
+};
+
+/*
+ * On ZX279132 with linear gpio-ranges, gpio3.0 (wifi-1v0), gpio2.15 (led-wlan),
+ * and gpio3.2 (led-power) request pins 48/47/50 while their actual pad mux
+ * fields in pinctrl+0x0c are p3-1 (bits 5:3), p3-0 (bits 2:0), and p3-3
+ * (bits 11:9). Bind those pads explicitly on &gpio3 so wifi-1v0-hog drives the
+ * 1.0V Wi-Fi rail high on cold boot without altering shared zx279132.dtsi
+ * gpio-ranges for other ZX279132 boards.
+ */
+&gpio3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&wifi_1v0_gpio_pins>;
+
+	wifi-1v0-hog {
+		gpio-hog;
+		gpios = <0 0>;
+		output-high;
+		line-name = "wifi-1v0-enable";
+	};
+};
+
+&pinctrl {
+	wifi_1v0_gpio_pins: wifi-1v0-gpio-pins {
+		function = "gpio";
+		pins = "p3-0", "p3-1", "p3-3";
+	};
 };

@@ -16,6 +16,10 @@
 	};
 };
 
+&spifc {
+	/delete-property/ wifi-3v3-gpios;
+};
+
 &msi0 {
 	status = "disabled";
 };
@@ -43,4 +47,25 @@
 &woe {
 	/delete-property/ memory-region;
 	status = "disabled";
+};
+
+&gpio1 {
+	wifi-perst-hog {
+		/delete-property/ output-high;
+		output-low;
+	};
+};
+
+&gpio2 {
+	wifi-1v8-hog {
+		/delete-property/ output-high;
+		output-low;
+	};
+};
+
+&gpio3 {
+	wifi-1v0-hog {
+		/delete-property/ output-high;
+		output-low;
+	};
 };
